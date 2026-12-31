@@ -1,0 +1,449 @@
+/// Reusable Archive Security, Path Hardening, Zip-Bomb Bounds & Entropy/Media Classifier.
+/// Pure Blood v0.0.26 — zero FFI, zero Process/Stdio, canonical core shared by WinBlood Files and Requiem Arcade.
+namespace requiem_archive
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum CompactAlgo {
+    Xpress4k
+    Xpress8k
+    Xpress16k
+    Lzx
+}
+
+pub fn compact_algo_arg(a: CompactAlgo) -> str {
+    match a {
+        .Xpress4k => "/EXE:XPRESS4K"
+        .Xpress8k => "/EXE:XPRESS8K"
+        .Xpress16k => "/EXE:XPRESS16K"
+        .Lzx => "/EXE:LZX"
+    }
+}
+
+pub fn compact_algo_name(a: CompactAlgo) -> str {
+    match a {
+        .Xpress4k => "XPRESS4K"
+        .Xpress8k => "XPRESS8K"
+        .Xpress16k => "XPRESS16K"
+        .Lzx => "LZX"
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ExtractLimits {
+    pub max_entries: u64 = 100000
+    pub max_total_bytes: u64 = 137438953472 // 128 GiB
+    pub max_single_file_bytes: u64 = 34359738368 // 32 GiB
+    pub max_expansion_ratio: u64 = 250
+    pub ratio_check_min_uncomp: u64 = 4194304 // 4 MiB threshold before ratio guard triggers
+    pub reject_symlinks: bool = true
+    pub reject_executables: bool = false
+    pub overwrite_existing: bool = true
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+pub fn path_ext_lower(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let segs = norm.split("/")
+    let leaf = if segs.is_empty() { norm } else { segs[segs.len() - 1].clone() }
+    let last_dot: i64 = -1
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == '.' { last_dot = i.to_i64() }
+    }
+    if last_dot <= 0 { return "" }
+    let idx = last_dot.to_u64()
+    ascii_lower(leaf[idx..leaf.len()].clone())
+}
+
+pub fn is_windows_reserved_name(segment: str) -> bool {
+    if segment.is_empty() { return false }
+    let lo = ascii_lower(segment)
+    // Strip everything from first '.' onward (CON.txt, CON .txt, NUL.bin are reserved on Windows!)
+    let raw_stem = try {
+        let pos = lo.find(".")?
+        lo[0..pos].clone()
+    } catch {
+        NotFound => lo.clone()
+    }
+    let end = raw_stem.len()
+    while end > 0 && raw_stem.byte(end - 1) == ' ' { end -= 1 }
+    let stem = raw_stem[0..end]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    if stem.len() == 4 {
+        let p3 = stem[0..3]
+        let last = stem.byte(3)
+        if (p3 == "com" || p3 == "lpt") && last >= '0' && last <= '9' { return true }
+    }
+    false
+}
+
+pub fn is_executable_ext(ext_lo: str) -> bool {
+    ext_lo == ".exe" || ext_lo == ".bat" || ext_lo == ".cmd" || ext_lo == ".ps1"
+        || ext_lo == ".vbs" || ext_lo == ".js" || ext_lo == ".msi" || ext_lo == ".scr"
+        || ext_lo == ".com" || ext_lo == ".dll" || ext_lo == ".pif" || ext_lo == ".hta"
+        || ext_lo == ".lnk" || ext_lo == ".reg"
+}
+
+/// Validates and normalizes an archive member path to forward-slash relative form.
+/// Blocks: empty paths, NUL/control bytes, leading `/` or `\`, UNC paths, drive letters,
+/// NTFS Alternate Data Streams (`:`), `..` or `.` traversal segments, trailing dots/spaces
+/// on Windows components, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+pub fn normalize_member_path(raw: str, is_dir: bool) -> Result<str, str> {
+    if raw.is_empty() { return .Err("Empty archive member path") }
+    if raw.len() > 4096 { return .Err("Archive member path exceeds 4096-byte safety limit") }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 0x20 || c == 0x7f { return .Err("Control or NUL character in archive path") }
+        if c == ':' { return .Err("Drive prefix or NTFS Alternate Data Stream (:) blocked in archive path") }
+        if c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return .Err("Illegal Windows filename character in archive path")
+        }
+    }
+    let norm = raw.replace("\\", "/")
+    if norm.starts_with("/") { return .Err("Absolute or UNC archive path blocked") }
+
+    // Trim trailing slash for directory entries before splitting segments
+    let trimmed = if norm.ends_with("/") { norm[0..norm.len() - 1].clone() } else { norm }
+    if trimmed.is_empty() { return .Err("Root-only archive member path blocked") }
+
+    let segs = trimmed.split("/")
+    if segs.len() > 64 { return .Err("Archive member nesting depth exceeds 64-segment limit: $raw") }
+    let clean: Vec<str> = Vec.with_capacity(segs.len())
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("Path traversal or empty segment blocked: $raw")
+        }
+        let last_ch = seg.byte(seg.len() - 1)
+        if last_ch == ' ' || last_ch == '.' {
+            return .Err("Trailing dot or space in Windows path segment blocked: $raw")
+        }
+        if is_windows_reserved_name(seg) {
+            return .Err("Windows reserved device name blocked: $seg")
+        }
+        clean.push(seg.clone())
+    }
+    let joined = std.text.join(clean, "/")
+    if is_dir { .Ok("$joined/") } else { .Ok(joined) }
+}
+
+/// Checks single-entry and cumulative zip-bomb safety bounds before allocating or writing.
+pub fn check_extract_bounds(
+    limits: ExtractLimits,
+    entries_so_far: u64,
+    total_so_far: u64,
+    comp_size: u64,
+    uncomp_size: u64
+) -> Result<(), str> {
+    if entries_so_far + 1 > limits.max_entries {
+        return .Err("Archive exceeds max_entries limit (${limits.max_entries})")
+    }
+    if uncomp_size > limits.max_single_file_bytes {
+        return .Err("Member exceeds max_single_file_bytes ($uncomp_size > ${limits.max_single_file_bytes})")
+    }
+    if uncomp_size > limits.max_total_bytes || total_so_far > limits.max_total_bytes - uncomp_size {
+        return .Err("Archive exceeds max_total_bytes limit (${limits.max_total_bytes})")
+    }
+    if limits.max_expansion_ratio > 0 && uncomp_size >= limits.ratio_check_min_uncomp {
+        let denom = if comp_size == 0 { 1 } else { comp_size }
+        if uncomp_size / denom > limits.max_expansion_ratio {
+            return .Err("Potential zip bomb blocked: expansion ratio ${uncomp_size / denom}x exceeds ${limits.max_expansion_ratio}x")
+        }
+    }
+    .Ok(())
+}
+
+/// Rejects case-insensitive duplicate file paths and file-vs-directory prefix collisions
+/// (e.g. `Foo/a.txt` + `foo/a.txt`, or file `sub` + file `sub/child.txt`, or file `sub` + dir `sub/`).
+pub fn validate_entry_collisions(clean_paths: [str], is_dirs: [bool]) -> Result<(), str> {
+    let file_keys = Set.new<str>()
+    let dir_keys = Set.new<str>()
+    for i in 0..clean_paths.len() {
+        let raw = clean_paths[i]
+        let is_d = is_dirs[i]
+        let trimmed = if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let lo = ascii_lower(trimmed)
+        if is_d {
+            if file_keys.contains(lo) {
+                return .Err("Archive path collision: directory conflicts with file '$raw'")
+            }
+            let _ = dir_keys.insert(lo)
+        } else {
+            if file_keys.contains(lo) {
+                return .Err("Archive path collision: duplicate case-insensitive file entry '$raw'")
+            }
+            if dir_keys.contains(lo) {
+                return .Err("Archive path collision: file conflicts with directory '$raw'")
+            }
+            let _ = file_keys.insert(lo)
+        }
+        // Record every ancestor prefix as a directory and fail if any ancestor was declared as a file
+        let segs = trimmed.split("/")
+        if segs.len() > 1 {
+            let prefix = ""
+            for s_idx in 0..segs.len() - 1 {
+                if s_idx > 0 { prefix.push("/") }
+                prefix.push(segs[s_idx])
+                let plo = ascii_lower(prefix)
+                if file_keys.contains(plo) {
+                    return .Err("Archive path collision: parent path '$prefix' is already a file")
+                }
+                let _ = dir_keys.insert(plo)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Returns true if `path` exists as a symlink or Windows NTFS junction/reparse point.
+pub fn is_reparse_or_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st_link = try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if st_link { return true }
+    try {
+        let _ = std.sys.Fs.read_link(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn canon_slash_lower(p: str) -> str {
+    let s = p.replace("\\", "/")
+    // Strip Windows extended-length prefix \\?\ if present
+    let stripped = if s.starts_with("//?/") { s[4..s.len()].clone() } else { s }
+    let end = stripped.len()
+    while end > 1 && stripped.byte(end - 1) == '/' {
+        // Preserve drive root like C:/
+        if end == 3 && stripped.byte(1) == ':' { break }
+        end -= 1
+    }
+    ascii_lower(stripped[0..end].clone())
+}
+
+/// Returns true iff `resolved_path` equals `resolved_root` or is strictly inside `resolved_root/`.
+pub fn path_within_root(resolved_root: str, resolved_path: str) -> bool {
+    let r = canon_slash_lower(resolved_root)
+    let p = canon_slash_lower(resolved_path)
+    if r.is_empty() || p.is_empty() { return false }
+    if p == r { return true }
+    if r.ends_with("/") { return p.starts_with(r) }
+    p.len() > r.len() && p.starts_with(r) && p.byte(r.len()) == '/'
+}
+
+priv fn resolve_best_effort(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => path.clone()
+    }
+}
+
+/// Validates and creates (if needed) an extraction root directory, failing closed if the
+/// root itself is a symlink/junction/reparse point or a non-directory file.
+/// Returns the canonical resolved root path for downstream containment checks.
+pub fn ensure_safe_dest_root(dest_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if dest_dir.trim().is_empty() { return .Err("Empty extraction destination directory") }
+    let exists = try { std.sys.Fs.exists(dest_dir)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        if is_reparse_or_symlink(dest_dir) {
+            return .Err("Blocked extraction root: destination is a symlink or reparse point: $dest_dir")
+        }
+        let st = try { std.sys.Fs.stat(dest_dir)? } catch {
+            err => return .Err("Cannot stat extraction root $dest_dir: $err")
+        }
+        if st.kind != .Dir {
+            return .Err("Blocked extraction root: destination exists and is not a directory: $dest_dir")
+        }
+    } else {
+        try { std.sys.Fs.make_dir_all(dest_dir)? } catch {
+            err => return .Err("Cannot create destination directory $dest_dir: $err")
+        }
+        if is_reparse_or_symlink(dest_dir) {
+            return .Err("Blocked extraction root: created destination resolved to reparse point: $dest_dir")
+        }
+    }
+    .Ok(resolve_best_effort(dest_dir))
+}
+
+/// Validates every ancestor component and the final target under `dest_dir` before any write.
+/// Rejects symlinks, Windows NTFS junctions/reparse points, escapes outside `dest_root_real`,
+/// file/directory kind conflicts, and overwrites when `overwrite_existing == false`.
+pub fn ensure_safe_extract_path(
+    dest_root_real: str,
+    dest_dir: str,
+    rel_slash: str,
+    is_dir: bool,
+    overwrite_existing: bool
+) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = if rel_slash.ends_with("/") { rel_slash[0..rel_slash.len() - 1].clone() } else { rel_slash.clone() }
+    let segs = trimmed.split("/")
+    let cur = dest_dir.clone()
+    let rel_acc = ""
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("Blocked unsafe segment during extraction: $rel_slash")
+        }
+        rel_acc = if rel_acc.is_empty() { seg.clone() } else { "$rel_acc/$seg" }
+        cur = join_win_path(dest_dir, rel_acc)
+        let is_last = i + 1 == segs.len()
+        let need_dir = is_dir || !is_last
+        let ex = try { std.sys.Fs.exists(cur)? } catch { std.sys.IoError { .. } => false }
+        if is_reparse_or_symlink(cur) {
+            return .Err("Blocked destination symlink/junction escape at $cur")
+        }
+        if need_dir {
+            if ex {
+                let st = try { std.sys.Fs.stat(cur)? } catch {
+                    err => return .Err("Cannot stat directory component $cur: $err")
+                }
+                if st.kind != .Dir {
+                    return .Err("Blocked extraction path conflict (expected directory): $cur")
+                }
+            } else {
+                try { std.sys.Fs.create_dir_mode(cur, 0o755)? } catch {
+                    _ => {
+                        try { std.sys.Fs.make_dir_all(cur)? } catch {
+                            err => return .Err("Failed creating directory $cur: $err")
+                        }
+                    }
+                }
+            }
+            if is_reparse_or_symlink(cur) {
+                return .Err("Blocked destination symlink/junction escape at $cur")
+            }
+            let rcur = resolve_best_effort(cur)
+            if !path_within_root(dest_root_real, rcur) {
+                return .Err("Blocked destination containment escape: $cur -> $rcur outside $dest_root_real")
+            }
+        } else {
+            if ex {
+                let st = try { std.sys.Fs.stat(cur)? } catch {
+                    err => return .Err("Cannot stat target file $cur: $err")
+                }
+                if st.kind == .Dir || st.kind == .Symlink || st.kind == .Other {
+                    return .Err("Blocked unsafe existing target at $cur (kind=${st.kind})")
+                }
+                if !overwrite_existing {
+                    return .Err("Refusing to overwrite existing file: $cur")
+                }
+            }
+        }
+    }
+    .Ok(cur)
+}
+
+/// Validates a standalone output file path (for single-member extraction): rejects symlink/junction
+/// parent or target, directory targets, and respects `overwrite_existing`.
+pub fn ensure_safe_dest_file(dest_file: str, overwrite_existing: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if dest_file.trim().is_empty() { return .Err("Empty destination file path") }
+    let par = parent_dir(dest_file)
+    if !par.is_empty() {
+        let _ = ensure_safe_dest_root(par)?
+    }
+    if is_reparse_or_symlink(dest_file) {
+        return .Err("Blocked symlink/reparse destination file: $dest_file")
+    }
+    let ex = try { std.sys.Fs.exists(dest_file)? } catch { std.sys.IoError { .. } => false }
+    if ex {
+        let st = try { std.sys.Fs.stat(dest_file)? } catch {
+            err => return .Err("Cannot stat destination file $dest_file: $err")
+        }
+        if st.kind != .File {
+            return .Err("Blocked non-file destination: $dest_file")
+        }
+        if !overwrite_existing {
+            return .Err("Refusing to overwrite existing file: $dest_file")
+        }
+    }
+    .Ok(())
+}
+
+/// Known pre-compressed media, video, image, and archive extensions that gain <2% from
+/// re-compression. Storing these uncompressed (method 0) saves massive CPU on game assets.
+pub fn is_already_compressed_ext(path: str) -> bool {
+    let ext = path_ext_lower(path)
+    ext == ".mp3" || ext == ".ogg" || ext == ".opus" || ext == ".flac" || ext == ".aac" || ext == ".m4a"
+        || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".avif" || ext == ".jxl"
+        || ext == ".mp4" || ext == ".m4v" || ext == ".webm" || ext == ".mkv" || ext == ".avi" || ext == ".mov"
+        || ext == ".bik" || ext == ".bk2" || ext == ".usm" || ext == ".ogv"
+        || ext == ".zip" || ext == ".7z" || ext == ".rar" || ext == ".gz" || ext == ".xz" || ext == ".zst"
+        || ext == ".br" || ext == ".bz2" || ext == ".lz4" || ext == ".cab" || ext == ".chd" || ext == ".cso"
+        || ext == ".rvz" || ext == ".rpgmvo" || ext == ".rpgmvp"
+}
+
+/// Fast smart-store heuristic: checks extension first, then runs a bounded 32 KiB Zstd probe
+/// on unknown binary blobs (e.g. `.pak`, `.bundle`, `.dat`, `.bin`). If the probe shrinks by
+/// less than 4% (`out >= 96%` of sample), skip compression and STORE directly!
+pub fn should_store_uncompressed(path: str, data: [u8]) -> bool {
+    if data.len() < 128 { return true }
+    if is_already_compressed_ext(path) { return true }
+    let probe_len = if data.len() > 32768 { 32768 } else { data.len() }
+    let compressed = std.compress.zstd.compress(data[0..probe_len])
+    compressed.len() * 100 >= probe_len * 96
+}
+
+pub fn hex_of_32(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let v = digest[i].to_u64()
+        b.push_byte(hex.byte((v >> 4) & 15))
+        b.push_byte(hex.byte(v & 15))
+    }
+    b.to_str() ?? ""
+}
+
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    hex_of_32(std.crypto.sha256(data))
+}
+
+pub fn parent_dir(path: str) -> str {
+    let last_sep: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { last_sep = i.to_i64() }
+    }
+    if last_sep <= 0 { return "" }
+    let idx = last_sep.to_u64()
+    // Preserve Windows drive root `C:\`
+    if idx == 2 && path.byte(1) == ':' { return path[0..3].clone() }
+    path[0..idx].clone()
+}
+
+pub fn join_win_path(base: str, rel_slash: str) -> str {
+    let clean_base = if base.ends_with("\\") || base.ends_with("/") {
+        base[0..base.len() - 1].clone()
+    } else {
+        base.clone()
+    }
+    let rel_norm = rel_slash.replace("\\", "/")
+    if rel_norm.is_empty() {
+        clean_base
+    } else if clean_base.contains("\\") {
+        let rel_win = rel_norm.replace("/", "\\")
+        "$clean_base\\$rel_win"
+    } else {
+        "$clean_base/$rel_norm"
+    }
+}
+
+pub fn path_leaf_name(path: str) -> str {
+    let n = path.len()
+    while n > 0 && (path.byte(n - 1) == '/' || path.byte(n - 1) == '\\') { n -= 1 }
+    let last: i64 = -1
+    for i in 0..n {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { last = i.to_i64() }
+    }
+    if last < 0 { path[0..n].clone() } else { path[(last + 1).to_u64()..n].clone() }
+}

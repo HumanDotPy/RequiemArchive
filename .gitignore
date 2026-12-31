@@ -1,0 +1,9 @@
+target/
+.blood/
+*.exe
+*.obj
+*.pdb
+*.lib
+*.msi
+*.zrqtmp
+*.zrqpart

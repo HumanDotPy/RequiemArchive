@@ -1,0 +1,1887 @@
+/// Adaptive Hybrid Parallel & Streaming ZIP64 Engine (`requiem_archive`).
+/// Combines:
+///   1. Whole-file in-memory fast path for small files (`< small_file_threshold`, default 4 MiB)
+///      parallelized across independent files with persistent worker scratch reuse.
+///   2. Independently decodable multi-frame Zstd (`4 MiB` frames + RFC 8878 Zstd Seekable Format
+///      skippable frame `0x184D2A5E` / footer `0x8F92EAB1`) for large files, enabling multi-core
+///      pack AND multi-core decode overlapped with sequential CRC-32 + SHA-256 + disk writes.
+///   3. Bounded streaming fallback (`std.compress.zstd.Decoder.drain_with` / 1 MiB Store chunks)
+///      so external single-frame or >4 GiB archives never blow RAM.
+///   4. Storage-aware scheduling: parallel I/O on NVMe/USB SSD, strictly sequential I/O waves
+///      on spinning HDD (`StorageClass.Hdd`) to prevent seek thrash while keeping CPU overlapped.
+namespace requiem_archive
+
+pub const ZSTD_SEEKABLE_SKIP_MAGIC: u32 = 0x184D_2A5E
+pub const ZSTD_SEEKABLE_FOOTER_MAGIC: u32 = 0x8F92_EAB1
+const HYBRID_STREAM_CHUNK: u64 = 1_048_576 // 1 MiB streaming buffer for non-seekable / Store large files
+
+@derive(Eq, Show, Copy)
+pub struct SeekFrame {
+    pub comp_off: u64
+    pub comp_size: u64
+    pub uncomp_off: u64
+    pub uncomp_size: u64
+}
+
+/// Encodes an RFC 8878 Zstd Seekable Format skippable frame (`0x184D2A5E` + footer `0x8F92EAB1`).
+/// Standard RFC 8878 decoders (`std.compress.zstd`, `libzstd`/`bsdtar`, `7-Zip`) skip this frame
+/// cleanly while our hybrid restore engine reads it in one tail `read_at` for parallel frame decode.
+pub fn build_zstd_seek_table(frames: [(u64, u64)]) -> Vec<u8> {
+    let n = frames.len()
+    let payload_len = n * 8 + 9
+    let b = std.bytes.Bytes.with_capacity(payload_len + 8)
+    b.push_u32_le(ZSTD_SEEKABLE_SKIP_MAGIC)
+    b.push_u32_le(payload_len.to_u32())
+    for i in 0..n {
+        let (csz, usz) = frames[i]
+        b.push_u32_le(csz.to_u32())
+        b.push_u32_le(usz.to_u32())
+    }
+    b.push_u32_le(n.to_u32())
+    b.push_byte(0u8) // descriptor: no per-frame xxh32 checksums (ZIP already verifies full CRC-32 + SHA-256)
+    b.push_u32_le(ZSTD_SEEKABLE_FOOTER_MAGIC)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strict fail-closed parser for RFC 8878 Zstd Seekable Format tail skippable frame.
+/// Returns `.None` if absent or if sums/offsets do not exactly match the ZIP entry bounds
+/// (in which case callers transparently fall back to streaming `std.compress.zstd.Decoder`).
+pub fn parse_zstd_seek_table(
+    fd: std.os.Fd,
+    data_off: u64,
+    comp_size: u64,
+    uncomp_size: u64
+) -> Option<Vec<SeekFrame>> needs { std.sys.Fs } {
+    if comp_size < 33 { return .None } // minimum: 2 frames + 17-byte skippable frame
+    let foot = std.bytes.Bytes.with_capacity(9)
+    let fgot = try { std.sys.Fs.read_at(fd, data_off + comp_size - 9, 9, mut foot)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if fgot != 9 { return .None }
+    let fb = foot.view_of()
+    if rd32(fb, 5) != ZSTD_SEEKABLE_FOOTER_MAGIC { return .None }
+    let desc = fb[4]
+    if (desc & 0x7Fu8) != 0u8 { return .None } // reserved bits must be 0
+    let has_ck = (desc & 0x80u8) != 0u8
+    let entry_sz: u64 = if has_ck { 12 } else { 8 }
+    let n_frames = rd32(fb, 0).to_u64()
+    if n_frames < 2 || n_frames > 1_048_576 { return .None }
+    let payload_len = n_frames * entry_sz + 9
+    let skip_total = payload_len + 8
+    if skip_total >= comp_size { return .None }
+
+    let tbl = std.bytes.Bytes.with_capacity(skip_total)
+    let tgot = try { std.sys.Fs.read_at(fd, data_off + comp_size - skip_total, skip_total, mut tbl)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if tgot != skip_total { return .None }
+    let tb = tbl.view_of()
+    if rd32(tb, 0) != ZSTD_SEEKABLE_SKIP_MAGIC { return .None }
+    if rd32(tb, 4).to_u64() != payload_len { return .None }
+
+    let out: Vec<SeekFrame> = Vec.with_capacity(n_frames)
+    let cur_c: u64 = 0
+    let cur_u: u64 = 0
+    let pos: u64 = 8
+    for _ in 0..n_frames {
+        let csz = rd32(tb, pos).to_u64()
+        let usz = rd32(tb, pos + 4).to_u64()
+        if csz == 0 { return .None }
+        if cur_c + csz > comp_size - skip_total { return .None }
+        if cur_u + usz > uncomp_size { return .None }
+        out.push(SeekFrame {
+            comp_off: data_off + cur_c,
+            comp_size: csz,
+            uncomp_off: cur_u,
+            uncomp_size: usz,
+        })
+        cur_c += csz
+        cur_u += usz
+        pos += entry_sz
+    }
+    if cur_c + skip_total != comp_size || cur_u != uncomp_size {
+        return .None
+    }
+    .Some(out)
+}
+
+// ============================================================================
+// Local File Header Validator (Shared by Streaming & Parallel Decoders)
+// ============================================================================
+
+priv fn validate_local_header_and_data_off(
+    fd: std.os.Fd,
+    fsize: u64,
+    e: ZipEntryInfo
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if e.local_offset + 30 > fsize {
+        return .Err("Local file header out of bounds for ${e.path}")
+    }
+    let lfh = std.bytes.Bytes.with_capacity(30)
+    let lgot = try { std.sys.Fs.read_at(fd, e.local_offset, 30, mut lfh)? } catch {
+        err => return .Err("Failed reading local header for ${e.path}: $err")
+    }
+    if lgot < 30 || rd32(lfh.view_of(), 0) != 0x04034b50 {
+        return .Err("Corrupt local file header signature for ${e.path}")
+    }
+    let lfh_flags = rd16(lfh.view_of(), 6)
+    if (lfh_flags & 1) != 0 {
+        return .Err("Encrypted local file header is not supported for ${e.path}")
+    }
+    let lfh_method = rd16(lfh.view_of(), 8)
+    let lfh_crc = rd32(lfh.view_of(), 14)
+    let lfh_comp = rd32(lfh.view_of(), 18).to_u64()
+    let lfh_uncomp = rd32(lfh.view_of(), 22).to_u64()
+    if lfh_method != e.method {
+        return .Err("Local/Central header method mismatch for ${e.path}")
+    }
+    if lfh_crc != 0 && lfh_crc != e.crc32 {
+        return .Err("Local/Central header CRC mismatch for ${e.path}")
+    }
+    if (lfh_flags & 8) == 0 {
+        if lfh_comp != 0 && lfh_comp != 0xFFFF_FFFF && lfh_comp != e.comp_size {
+            return .Err("Local/Central header compressed size mismatch for ${e.path}")
+        }
+        if lfh_uncomp != 0 && lfh_uncomp != 0xFFFF_FFFF && lfh_uncomp != e.uncomp_size {
+            return .Err("Local/Central header uncompressed size mismatch for ${e.path}")
+        }
+    }
+    let lfh_nlen = rd16(lfh.view_of(), 26).to_u64()
+    let lfh_elen = rd16(lfh.view_of(), 28).to_u64()
+    let data_off = e.local_offset + 30 + lfh_nlen + lfh_elen
+    if data_off > fsize || e.comp_size > fsize - data_off {
+        return .Err("Compressed payload out of bounds for ${e.path}")
+    }
+    .Ok(data_off)
+}
+
+priv fn write_bytes_target(
+    target: str,
+    data: [u8],
+    atomic_files: bool
+) -> Result<(), str> needs { std.sys.Fs } {
+    if is_reparse_or_symlink(target) {
+        return .Err("Blocked symlink/reparse target before write: $target")
+    }
+    if atomic_files {
+        try { std.sys.Fs.write_atomic(target, data)? } catch {
+            err => return .Err("Failed atomic write to $target: $err")
+        }
+    } else {
+        let out_fd = try { std.sys.Fs.open(target, .Truncate)? } catch {
+            err => return .Err("Failed opening $target for write: $err")
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
+        if !data.is_empty() {
+            try { std.sys.Fs.write_all(out_fd, data)? } catch {
+                err => return .Err("Failed writing $target: $err")
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Bounded Streaming Large-File Decoder (Store / Single-Frame Zstd / Deflate)
+// Handles >4 GiB entries with ~2-16 MiB RAM, inline CRC-32 + SHA-256!
+// ============================================================================
+
+pub fn decode_large_entry_streaming(
+    fd: std.os.Fd,
+    fsize: u64,
+    e: ZipEntryInfo,
+    target_path: str,
+    write_file: bool,
+    atomic_files: bool,
+    expected_sha256: str,
+    cancel: std.sync.Atomic<u64>
+) -> Result<bool, str> needs { std.sys.Fs } {
+    decode_large_entry_streaming_cb(
+        fd, fsize, e, target_path, write_file, atomic_files, expected_sha256,
+        || { cancel.load(.Acquire) != 0 }
+    )
+}
+
+pub fn decode_large_entry_streaming_cb(
+    fd: std.os.Fd,
+    fsize: u64,
+    e: ZipEntryInfo,
+    target_path: str,
+    write_file: bool,
+    atomic_files: bool,
+    expected_sha256: str,
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let data_off = validate_local_header_and_data_off(fd, fsize, e)?
+    let check_sha = !expected_sha256.is_empty()
+
+    // Method 8 (Deflate) has no incremental stream inflater in std.compress.deflate 0.0.26;
+    // decode via bounded one-shot scratch buffer with inline CRC-32 + SHA-256.
+    if e.method == ZIP_METHOD_DEFLATE {
+        if is_cancelled() { return .Ok(true) }
+        let raw_buf = std.bytes.Bytes.with_capacity(e.comp_size)
+        if e.comp_size > 0 {
+            let got = try { std.sys.Fs.read_at(fd, data_off, e.comp_size, mut raw_buf)? } catch {
+                err => return .Err("Read deflate payload failed for ${e.path}: $err")
+            }
+            if got != e.comp_size { return .Err("Truncated deflate payload for ${e.path}") }
+        }
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let out_buf: Vec<u8> = Vec.with_capacity(e.uncomp_size)
+        let opts = std.compress.deflate.Options {
+            max_out: e.uncomp_size,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        }
+        let n = try {
+            std.compress.deflate.inflate_with_scratch_into(raw_buf.view_of(), opts, mut scratch, mut out_buf)?
+        } catch {
+            err => return .Err("Deflate corruption in ${e.path}: $err")
+        }
+        if n != e.uncomp_size {
+            return .Err("Inflated size mismatch in ${e.path}: expected ${e.uncomp_size}, got $n")
+        }
+        let actual_crc = std.hash.crc32(out_buf.view_of())
+        if actual_crc != e.crc32 {
+            return .Err("CRC-32 mismatch in ${e.path}: expected ${e.crc32}, got $actual_crc")
+        }
+        if check_sha {
+            let actual_sha = sha256_bytes_hex(out_buf.view_of())
+            if actual_sha != expected_sha256 {
+                return .Err("SHA-256 mismatch in ${e.path}: expected $expected_sha256, got $actual_sha")
+            }
+        }
+        if write_file {
+            write_bytes_target(target_path, out_buf.view_of(), atomic_files)?
+            if e.mtime_unix > 0 {
+                let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+                let _ = try std.sys.Fs.set_times(target_path, .Omit, .At { value: ts })
+            }
+        }
+        return .Ok(false)
+    }
+
+    if e.method != ZIP_METHOD_STORE && e.method != ZIP_METHOD_ZSTD {
+        return .Err("Unsupported ZIP compression method ${e.method} in ${e.path}")
+    }
+    if e.method == ZIP_METHOD_STORE && e.comp_size != e.uncomp_size {
+        return .Err("Stored size mismatch for ${e.path}: comp=${e.comp_size}, uncomp=${e.uncomp_size}")
+    }
+
+    let write_path = if write_file && atomic_files { "$target_path.zrqpart" } else { target_path.clone() }
+    if write_file {
+        if is_reparse_or_symlink(target_path) || is_reparse_or_symlink(write_path) {
+            return .Err("Blocked symlink/reparse target before streaming write: $target_path")
+        }
+    }
+    let cleanup_part = write_file
+    defer {
+        if cleanup_part && write_file {
+            let _ = try std.sys.Fs.remove(write_path)
+        }
+    }
+
+    let crc: u32 = 0
+    let sha = std.crypto.Sha256.new()
+    let total_out: u64 = 0
+    let cancelled = false
+
+    let stream_res: Result<(), str> = if write_file {
+        let ofd = try { std.sys.Fs.open(write_path, .Truncate)? } catch {
+            err => return .Err("Failed creating output $write_path: $err")
+        }
+        defer std.sys.Fs.close_quiet(move ofd)
+        stream_decode_body_cb(fd, data_off, e, true, ofd, check_sha, mut crc, mut sha, mut total_out, mut cancelled, is_cancelled)
+    } else {
+        stream_decode_body_cb(fd, data_off, e, false, fd, check_sha, mut crc, mut sha, mut total_out, mut cancelled, is_cancelled)
+    }
+    stream_res?
+
+    if cancelled { return .Ok(true) }
+    if total_out != e.uncomp_size {
+        return .Err("Decoded size mismatch in ${e.path}: expected ${e.uncomp_size}, got $total_out")
+    }
+    if crc != e.crc32 {
+        return .Err("CRC-32 mismatch in ${e.path}: expected ${e.crc32}, got $crc")
+    }
+    if check_sha {
+        let actual_sha = hex_of_32(sha.finish())
+        if actual_sha != expected_sha256 {
+            return .Err("SHA-256 mismatch in ${e.path}: expected $expected_sha256, got $actual_sha")
+        }
+    }
+
+    if write_file {
+        if atomic_files {
+            if is_reparse_or_symlink(target_path) {
+                return .Err("Blocked symlink/reparse target before atomic publish: $target_path")
+            }
+            let _ = try std.sys.Fs.remove(target_path)
+            try { std.sys.Fs.rename(write_path, target_path)? } catch {
+                err => return .Err("Atomic rename $write_path -> $target_path failed: $err")
+            }
+        }
+        cleanup_part = false
+        if e.mtime_unix > 0 {
+            let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+            let _ = try std.sys.Fs.set_times(target_path, .Omit, .At { value: ts })
+        }
+    }
+    .Ok(false)
+}
+
+priv fn stream_decode_body_cb(
+    fd: std.os.Fd,
+    data_off: u64,
+    e: ZipEntryInfo,
+    do_write: bool,
+    out_fd: std.os.Fd,
+    check_sha: bool,
+    mut crc: u32,
+    mut sha: std.crypto.Sha256,
+    mut total_out: u64,
+    mut cancelled: bool,
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<(), str> needs { std.sys.Fs } {
+    let chunk_buf = std.bytes.Bytes.with_capacity(HYBRID_STREAM_CHUNK)
+    if e.method == ZIP_METHOD_STORE {
+        let off: u64 = 0
+        while off < e.comp_size {
+            if is_cancelled() { cancelled = true; break }
+            let want = if e.comp_size - off > HYBRID_STREAM_CHUNK { HYBRID_STREAM_CHUNK } else { e.comp_size - off }
+            chunk_buf.clear()
+            let got = try { std.sys.Fs.read_at(fd, data_off + off, want, mut chunk_buf)? } catch {
+                err => return .Err("Stream store read failed for ${e.path}: $err")
+            }
+            if got == 0 { return .Err("Truncated stored stream for ${e.path}") }
+            if got > e.uncomp_size || total_out > e.uncomp_size - got {
+                return .Err("Stored stream exceeded declared size for ${e.path}")
+            }
+            let sl = chunk_buf.view_of()[0..got]
+            crc = std.hash.crc32_from(crc, sl)
+            if check_sha { sha.update(sl) }
+            if do_write {
+                try { std.sys.Fs.write_all(out_fd, sl)? } catch {
+                    err => return .Err("Stream store write failed for ${e.path}: $err")
+                }
+            }
+            total_out += got
+            off += got
+        }
+        return .Ok(())
+    }
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+        max_out: e.uncomp_size,
+        max_window: 134_217_728,
+        reject_large_window: true,
+    })
+    let write_err = ""
+    let off: u64 = 0
+    while off < e.comp_size {
+        if is_cancelled() { cancelled = true; break }
+        let want = if e.comp_size - off > HYBRID_STREAM_CHUNK { HYBRID_STREAM_CHUNK } else { e.comp_size - off }
+        chunk_buf.clear()
+        let got = try { std.sys.Fs.read_at(fd, data_off + off, want, mut chunk_buf)? } catch {
+            err => return .Err("Stream zstd read failed for ${e.path}: $err")
+        }
+        if got == 0 { return .Err("Truncated zstd stream for ${e.path}") }
+        let sl = chunk_buf.view_of()[0..got]
+        let _ = try {
+            dec.drain_with(sl, 0u64, |piece| {
+                if !piece.is_empty() && write_err.is_empty() {
+                    if piece.len() > e.uncomp_size || total_out > e.uncomp_size - piece.len() {
+                        write_err = "Zstd stream exceeded declared size for ${e.path}"
+                        return
+                    }
+                    crc = std.hash.crc32_from(crc, piece)
+                    if check_sha { sha.update(piece) }
+                    total_out += piece.len()
+                    if do_write {
+                        let _ = try { std.sys.Fs.write_all(out_fd, piece)? } catch {
+                            err => { write_err = "Stream zstd write failed: $err" }
+                        }
+                    }
+                }
+            })?
+        } catch {
+            err => return .Err("Zstd streaming corruption in ${e.path}: $err")
+        }
+        if !write_err.is_empty() { return .Err(write_err) }
+        off += got
+    }
+    if !cancelled {
+        let _ = try {
+            dec.finish_with(|piece| {
+                if !piece.is_empty() && write_err.is_empty() {
+                    if piece.len() > e.uncomp_size || total_out > e.uncomp_size - piece.len() {
+                        write_err = "Zstd stream tail exceeded declared size for ${e.path}"
+                        return
+                    }
+                    crc = std.hash.crc32_from(crc, piece)
+                    if check_sha { sha.update(piece) }
+                    total_out += piece.len()
+                    if do_write {
+                        let _ = try { std.sys.Fs.write_all(out_fd, piece)? } catch {
+                            err => { write_err = "Stream zstd tail write failed: $err" }
+                        }
+                    }
+                }
+            })?
+        } catch {
+            err => return .Err("Zstd stream finish error in ${e.path}: $err")
+        }
+        if !write_err.is_empty() { return .Err(write_err) }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Overlapped Parallel Frame Decoder for Multi-Frame Seekable Zstd Entries
+// (Even a single 20 GiB .pak file decodes across W cores with bounded RAM!)
+// ============================================================================
+
+priv struct StreamWriteOutcome {
+    total_out: u64
+    crc: u32
+    sha_hex: str
+    err: str
+}
+
+priv struct FrameDecodeItem {
+    ok: bool
+    bytes: Vec<u8>
+    err: str
+}
+
+priv fn decode_large_zstd_seekable_parallel(
+    archive_path: str,
+    e: ZipEntryInfo,
+    frames: [SeekFrame],
+    target_path: str,
+    write_file: bool,
+    plan: ResolvedPlan,
+    expected_sha256: str,
+    cancel: std.sync.Atomic<u64>
+) -> Result<bool, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let check_sha = !expected_sha256.is_empty()
+    let write_path = if write_file && plan.atomic_output_files { "$target_path.zrqpart" } else { target_path.clone() }
+    let cleanup_part = write_file
+    defer {
+        if cleanup_part && write_file {
+            let _ = try std.sys.Fs.remove(write_path)
+        }
+    }
+
+    let n_frames = frames.len()
+    let batch_cap = plan.max_inflight_frames
+    let abort = std.sync.Atomic.new<u64>(0)
+    let ch = std.sync.Channel.new<Vec<u8>>(4)
+    let sink = ch.sink()
+
+    let decode_err = ""
+    let cancelled = false
+
+    let outcome = scope {
+        // Persistent Writer + Hasher task: borrows `ch` (Shareable), strictly sequential writes
+        // + CRC-32 + SHA-256 running OVERLAPPED with the multi-core frame decode pool!
+        let writer_task = fork {
+            let crc: u32 = 0
+            let sha = std.crypto.Sha256.new()
+            let tot: u64 = 0
+            let werr = ""
+
+            if write_file {
+                let open_r: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(write_path, .Truncate)?) } catch {
+                    err => .Err("Failed opening $write_path: $err")
+                }
+                match open_r {
+                    .Err(err) => {
+                        werr = err
+                        abort.store(1, .Release)
+                        while true {
+                            let p_opt: Option<Vec<u8>> = try { .Some(ch.recv()?) } catch { std.sync.ChannelClosed => .None }
+                            if p_opt.is_none() { break }
+                        }
+                    }
+                    .Ok(ofd) => {
+                        defer std.sys.Fs.close_quiet(move ofd)
+                        while true {
+                            let piece_opt: Option<Vec<u8>> = try { .Some(ch.recv()?) } catch {
+                                std.sync.ChannelClosed => .None
+                            }
+                            let .Some(piece) = piece_opt else { break }
+                            if !werr.is_empty() { continue }
+                            let sl = piece.view_of()
+                            crc = std.hash.crc32_from(crc, sl)
+                            if check_sha { sha.update(sl) }
+                            let _ = try { std.sys.Fs.write_all(ofd, sl)? } catch {
+                                err => { werr = "Parallel stream write failed: $err"; abort.store(1, .Release) }
+                            }
+                            tot += sl.len()
+                        }
+                    }
+                }
+            } else {
+                while true {
+                    let piece_opt: Option<Vec<u8>> = try { .Some(ch.recv()?) } catch {
+                        std.sync.ChannelClosed => .None
+                    }
+                    let .Some(piece) = piece_opt else { break }
+                    let sl = piece.view_of()
+                    crc = std.hash.crc32_from(crc, sl)
+                    if check_sha { sha.update(sl) }
+                    tot += sl.len()
+                }
+            }
+            let sh = if check_sha && werr.is_empty() { hex_of_32(sha.finish()) } else { "" }
+            StreamWriteOutcome { total_out: tot, crc, sha_hex: sh, err: werr }
+        }
+
+        let start: u64 = 0
+        while start < n_frames && decode_err.is_empty() && abort.load(.Acquire) == 0 {
+            if cancel.load(.Acquire) != 0 {
+                cancelled = true
+                abort.store(1, .Release)
+                break
+            }
+            let rem = n_frames - start
+            let blen = if rem > batch_cap { batch_cap } else { rem }
+            let bw = if blen < plan.workers { blen } else { plan.workers }
+
+            let decoded: Vec<FrameDecodeItem> = if plan.sequential_io {
+                // HDD mode: read all compressed frames in batch strictly sequentially first!
+                let comp_chunks: Vec<Vec<u8>> = Vec.with_capacity(blen)
+                let open_s: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(archive_path, .Read)?) } catch {
+                    err => .Err("Cannot open archive $archive_path: $err")
+                }
+                match open_s {
+                    .Err(err) => { decode_err = err }
+                    .Ok(sfd) => {
+                        defer std.sys.Fs.close_quiet(move sfd)
+                        for k in 0..blen {
+                            let fr = frames[start + k]
+                            let rb = std.bytes.Bytes.with_capacity(fr.comp_size)
+                            let got = try { std.sys.Fs.read_at(sfd, fr.comp_off, fr.comp_size, mut rb)? } catch {
+                                err => { decode_err = "HDD sequential frame read failed: $err"; 0 }
+                            }
+                            if !decode_err.is_empty() { break }
+                            if got != fr.comp_size { decode_err = "Truncated Zstd frame in ${e.path}"; break }
+                            comp_chunks.push(std.bytes.Bytes.into_vec(move rb))
+                        }
+                    }
+                }
+                if !decode_err.is_empty() {
+                    []
+                } else {
+                    std.tasks.for_n_bounded(blen, bw, |k| {
+                        let fr = frames[start + k]
+                        let out_v: Vec<u8> = Vec.with_capacity(fr.uncomp_size)
+                        let sc = std.compress.zstd.DecompressScratch.new()
+                        let res = try {
+                            let n = std.compress.zstd.decompress_with_scratch_into(comp_chunks[k].view_of(), fr.uncomp_size, mut sc, mut out_v)?
+                            if n != fr.uncomp_size {
+                                FrameDecodeItem { ok: false, bytes: [], err: "Frame size mismatch in ${e.path}" }
+                            } else {
+                                FrameDecodeItem { ok: true, bytes: out_v, err: "" }
+                            }
+                        } catch {
+                            err => FrameDecodeItem { ok: false, bytes: [], err: "Zstd frame corruption in ${e.path}: $err" }
+                        }
+                        res
+                    })
+                }
+            } else {
+                // SSD mode: each worker opens its own read-only archive fd (zero Windows handle-lock
+                // contention!) and reads + decodes its assigned frames in parallel.
+                let batch_w = bw
+                let per_worker = std.tasks.run_workers(batch_w, |wid| {
+                    let local_res: Vec<(u64, FrameDecodeItem)> = []
+                    let wfd_res: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(archive_path, .Read)?) } catch {
+                        err => .Err("Worker open failed: $err")
+                    }
+                    let wfd = match wfd_res {
+                        .Ok(f) => f
+                        .Err(err) => {
+                            local_res.push((wid, FrameDecodeItem { ok: false, bytes: [], err }))
+                            return local_res
+                        }
+                    }
+                    defer std.sys.Fs.close_quiet(move wfd)
+
+                    let sc = std.compress.zstd.DecompressScratch.new()
+                    let rbuf = std.bytes.Bytes.with_capacity(1_048_576)
+                    let k = wid
+                    while k < blen {
+                        if abort.load(.Acquire) != 0 { break }
+                        let fr = frames[start + k]
+                        rbuf.clear()
+                        let got_res: Result<u64, str> = try { .Ok(std.sys.Fs.read_at(wfd, fr.comp_off, fr.comp_size, mut rbuf)?) } catch {
+                            err => .Err("Worker read_at failed: $err")
+                        }
+                        let item = match got_res {
+                            .Err(err) => FrameDecodeItem { ok: false, bytes: [], err }
+                            .Ok(got) => {
+                                if got != fr.comp_size {
+                                    FrameDecodeItem { ok: false, bytes: [], err: "Truncated frame in ${e.path}" }
+                                } else {
+                                    let out_v: Vec<u8> = Vec.with_capacity(fr.uncomp_size)
+                                    try {
+                                        let n = std.compress.zstd.decompress_with_scratch_into(rbuf.view_of()[0..got], fr.uncomp_size, mut sc, mut out_v)?
+                                        if n != fr.uncomp_size {
+                                            FrameDecodeItem { ok: false, bytes: [], err: "Frame decoded length mismatch in ${e.path}" }
+                                        } else {
+                                            FrameDecodeItem { ok: true, bytes: out_v, err: "" }
+                                        }
+                                    } catch {
+                                        err => FrameDecodeItem { ok: false, bytes: [], err: "Zstd frame decode error in ${e.path}: $err" }
+                                    }
+                                }
+                            }
+                        }
+                        if !item.ok { abort.store(1, .Release) }
+                        local_res.push((k, item))
+                        k += batch_w
+                    }
+                    local_res
+                })
+
+                // Reassemble worker results in exact frame order 0..blen (move out without cloning payloads)
+                let ordered: Vec<FrameDecodeItem> = Vec.with_capacity(blen)
+                for _ in 0..blen { ordered.push(FrameDecodeItem { ok: false, bytes: [], err: "missing frame" }) }
+                for bi in 0..per_worker.len() {
+                    for pi in 0..per_worker[bi].len() {
+                        let k = per_worker[bi][pi].0
+                        if k < blen {
+                            ordered[k] = FrameDecodeItem {
+                                ok: per_worker[bi][pi].1.ok,
+                                bytes: std.mem.take(mut per_worker[bi][pi].1.bytes),
+                                err: per_worker[bi][pi].1.err.clone(),
+                            }
+                        }
+                    }
+                }
+                ordered
+            }
+
+            if !decode_err.is_empty() {
+                abort.store(1, .Release)
+                break
+            }
+
+            for k in 0..decoded.len() {
+                if !decoded[k].ok {
+                    decode_err = decoded[k].err.clone()
+                    abort.store(1, .Release)
+                    break
+                }
+                let payload = std.mem.take(mut decoded[k].bytes)
+                let sent = sink.send(move payload)
+                if sent.is_err() {
+                    abort.store(1, .Release)
+                    break
+                }
+            }
+            start += blen
+        }
+
+        std.sync.Sink.release(move sink)
+        std.tasks.Task.join_ok(move writer_task)
+    }
+    std.sync.Channel.release(move ch)
+
+    if cancelled { return .Ok(true) }
+    if !decode_err.is_empty() { return .Err(decode_err) }
+    if !outcome.err.is_empty() { return .Err(outcome.err) }
+    if outcome.total_out != e.uncomp_size {
+        return .Err("Parallel Zstd decoded size mismatch in ${e.path}: expected ${e.uncomp_size}, got ${outcome.total_out}")
+    }
+    if outcome.crc != e.crc32 {
+        return .Err("CRC-32 mismatch in ${e.path}: expected ${e.crc32}, got ${outcome.crc}")
+    }
+    if check_sha && outcome.sha_hex != expected_sha256 {
+        return .Err("SHA-256 mismatch in ${e.path}: expected $expected_sha256, got ${outcome.sha_hex}")
+    }
+
+    if write_file {
+        if plan.atomic_output_files {
+            let _ = try std.sys.Fs.remove(target_path)
+            try { std.sys.Fs.rename(write_path, target_path)? } catch {
+                err => return .Err("Atomic rename $write_path -> $target_path failed: $err")
+            }
+        }
+        cleanup_part = false
+        if e.mtime_unix > 0 {
+            let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+            let _ = try std.sys.Fs.set_times(target_path, .Omit, .At { value: ts })
+        }
+    }
+    .Ok(false)
+}
+
+// ============================================================================
+// Adaptive Hybrid Parallel ZIP64 Create
+// ============================================================================
+
+priv struct PackedSmallResult {
+    ok: bool
+    item_idx: u64
+    clean_name: str
+    mtime_unix: i64
+    method: u16
+    crc32: u32
+    uncomp_size: u64
+    payload: Vec<u8>
+    sha256_hex: str
+    err: str
+}
+
+priv fn write_lfh_and_payload(
+    fd: std.os.Fd,
+    mut cursor: u64,
+    clean_name: str,
+    mtime_unix: i64,
+    chosen_method: u16,
+    crc: u32,
+    uncomp_sz: u64,
+    payload: [u8],
+    is_dir: bool,
+    force_zip64: bool,
+    mut hdr_buf: std.bytes.Bytes
+) -> Result<(u64, bool), str> needs { std.sys.Fs } {
+    let comp_sz = payload.len()
+    let local_off = cursor
+    let need_z64_sz = force_zip64 || uncomp_sz >= ZIP64_LIMIT_U32 || comp_sz >= ZIP64_LIMIT_U32
+    let need_z64_off = force_zip64 || local_off >= ZIP64_LIMIT_U32
+    let name_bytes = std.bytes.of_str(clean_name)
+    let (dos_time, dos_date) = unix_to_dos_datetime(mtime_unix)
+    let extra = build_extra_fields(need_z64_sz, false, uncomp_sz, comp_sz, local_off, mtime_unix, true)
+    let ver_needed: u16 = if need_z64_sz || need_z64_off { 45 } else if chosen_method == ZIP_METHOD_ZSTD { 63 } else { 20 }
+
+    hdr_buf.clear()
+    hdr_buf.push_u32_le(0x04034b50)
+    hdr_buf.push_u16_le(ver_needed)
+    hdr_buf.push_u16_le(0x0800)
+    hdr_buf.push_u16_le(chosen_method)
+    hdr_buf.push_u16_le(dos_time)
+    hdr_buf.push_u16_le(dos_date)
+    hdr_buf.push_u32_le(crc)
+    hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { comp_sz.to_u32() })
+    hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { uncomp_sz.to_u32() })
+    hdr_buf.push_u16_le(name_bytes.len().to_u16())
+    hdr_buf.push_u16_le(extra.len().to_u16())
+    hdr_buf.push_bytes(name_bytes.view_of())
+    hdr_buf.push_bytes(extra.view_of())
+
+    try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+        e => return .Err("Write LFH failed: $e")
+    }
+    cursor += hdr_buf.len()
+    if !is_dir && comp_sz > 0 {
+        try { std.sys.Fs.write_all(fd, payload)? } catch {
+            e => return .Err("Write payload failed: $e")
+        }
+        cursor += comp_sz
+    }
+    .Ok((local_off, need_z64_sz || need_z64_off))
+}
+
+priv fn pack_large_file_framed(
+    fd: std.os.Fd,
+    mut cursor: u64,
+    item: WalkItem,
+    clean_name: str,
+    opts: ZipCreateOptions,
+    plan: ResolvedPlan,
+    mut hdr_buf: std.bytes.Bytes,
+    cancel: std.sync.Atomic<u64>
+) -> Result<(ZipEntryInfo, bool), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let in_fd = try { std.sys.Fs.open(item.full_path, .Read)? } catch {
+        e => return .Err("Failed opening large file ${item.full_path}: $e")
+    }
+    defer std.sys.Fs.close_quiet(move in_fd)
+
+    let uncomp_sz = item.size
+    let probe = std.bytes.Bytes.with_capacity(32768)
+    let probe_n = try { std.sys.Fs.read_at(in_fd, 0, 32768, mut probe)? } catch {
+        e => return .Err("Probe read failed on ${item.full_path}: $e")
+    }
+    let want_store = opts.method == ZIP_METHOD_STORE
+        || (opts.smart_store && should_store_uncompressed(clean_name, probe.view_of()[0..probe_n]))
+
+    // Deflate on large files (4 MiB..256 MiB): whole-file deflate if explicitly requested;
+    // Zstd (method 93) uses parallel independently decodable frames + seek table!
+    if !want_store && opts.method == ZIP_METHOD_DEFLATE {
+        if uncomp_sz > 268_435_456 {
+            return .Err("Large file >256 MiB with Deflate exceeds bounded RAM cap; use Zstd (method 93) or Store")
+        }
+        let whole = std.bytes.Bytes.with_capacity(uncomp_sz)
+        try { std.sys.Fs.read_into(item.full_path, mut whole)? } catch {
+            e => return .Err("Read large deflate file failed: $e")
+        }
+        let plain = whole.view_of()
+        let crc = std.hash.crc32(plain)
+        let sha_hex = if opts.compute_sha256 { sha256_bytes_hex(plain) } else { "" }
+        let sc = std.compress.deflate.CompressScratch.new()
+        let cbuf: Vec<u8> = []
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(plain, opts.deflate_level, mut sc, mut cbuf)
+        let use_store = opts.smart_store && cbuf.len() >= uncomp_sz
+        let method = if use_store { ZIP_METHOD_STORE } else { ZIP_METHOD_DEFLATE }
+        let pay = if use_store { plain } else { cbuf.view_of() }
+        let (loff, z64) = write_lfh_and_payload(fd, mut cursor, clean_name, item.mtime_unix, method, crc, uncomp_sz, pay, false, opts.force_zip64, mut hdr_buf)?
+        return .Ok((ZipEntryInfo {
+            path: clean_name.clone(),
+            method,
+            crc32: crc,
+            comp_size: pay.len(),
+            uncomp_size: uncomp_sz,
+            local_offset: loff,
+            mtime_unix: item.mtime_unix,
+            ext_attrs: 0x0000_0020,
+            is_dir: false,
+            is_symlink: false,
+            is_zip64: z64,
+            sha256_hex: sha_hex,
+        }, false))
+    }
+
+    let chosen_method = if want_store { ZIP_METHOD_STORE } else { ZIP_METHOD_ZSTD }
+    let local_off = cursor
+    let name_bytes = std.bytes.of_str(clean_name)
+    let (dos_time, dos_date) = unix_to_dos_datetime(item.mtime_unix)
+    let extra_ph = build_extra_fields(true, false, uncomp_sz, uncomp_sz, local_off, item.mtime_unix, true)
+    let ver_needed: u16 = if chosen_method == ZIP_METHOD_ZSTD { 63 } else { 45 }
+
+    hdr_buf.clear()
+    hdr_buf.push_u32_le(0x04034b50)
+    hdr_buf.push_u16_le(ver_needed)
+    hdr_buf.push_u16_le(0x0800)
+    hdr_buf.push_u16_le(chosen_method)
+    hdr_buf.push_u16_le(dos_time)
+    hdr_buf.push_u16_le(dos_date)
+    hdr_buf.push_u32_le(0)
+    hdr_buf.push_u32_le(0xFFFF_FFFF)
+    hdr_buf.push_u32_le(0xFFFF_FFFF)
+    hdr_buf.push_u16_le(name_bytes.len().to_u16())
+    hdr_buf.push_u16_le(extra_ph.len().to_u16())
+    hdr_buf.push_bytes(name_bytes.view_of())
+    hdr_buf.push_bytes(extra_ph.view_of())
+    try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+        e => return .Err("Write streamed LFH failed: $e")
+    }
+    let extra_file_off = cursor + 30 + name_bytes.len()
+    cursor += hdr_buf.len()
+
+    let crc: u32 = 0
+    let sha = std.crypto.Sha256.new()
+    let written_comp: u64 = 0
+
+    if chosen_method == ZIP_METHOD_STORE {
+        let sbuf = std.bytes.Bytes.with_capacity(HYBRID_STREAM_CHUNK)
+        let off: u64 = 0
+        while off < uncomp_sz {
+            if cancel.load(.Acquire) != 0 { return .Ok((ZipEntryInfo {}, true)) }
+            let want = if uncomp_sz - off > HYBRID_STREAM_CHUNK { HYBRID_STREAM_CHUNK } else { uncomp_sz - off }
+            sbuf.clear()
+            let got = try { std.sys.Fs.read_at(in_fd, off, want, mut sbuf)? } catch {
+                e => return .Err("Large store read failed: $e")
+            }
+            if got == 0 { break }
+            let sl = sbuf.view_of()[0..got]
+            crc = std.hash.crc32_from(crc, sl)
+            if opts.compute_sha256 { sha.update(sl) }
+            try { std.sys.Fs.write_all(fd, sl)? } catch {
+                e => return .Err("Large store write failed: $e")
+            }
+            written_comp += got
+            cursor += got
+            off += got
+        }
+    } else {
+        // Multi-frame independent Zstd compression in bounded parallel batches!
+        let fsz = plan.frame_size_bytes
+        let frame_meta: Vec<(u64, u64)> = []
+        let off: u64 = 0
+        while off < uncomp_sz {
+            if cancel.load(.Acquire) != 0 { return .Ok((ZipEntryInfo {}, true)) }
+            let raw_batch: Vec<Vec<u8>> = Vec.with_capacity(plan.max_inflight_frames)
+            let b_cnt: u64 = 0
+            while off < uncomp_sz && b_cnt < plan.max_inflight_frames {
+                if cancel.load(.Acquire) != 0 { return .Ok((ZipEntryInfo {}, true)) }
+                let want = if uncomp_sz - off > fsz { fsz } else { uncomp_sz - off }
+                let cb = std.bytes.Bytes.with_capacity(want)
+                let got = try { std.sys.Fs.read_at(in_fd, off, want, mut cb)? } catch {
+                    e => return .Err("Large framed read failed: $e")
+                }
+                if got == 0 { break }
+                let v = std.bytes.Bytes.into_vec(move cb)
+                crc = std.hash.crc32_from(crc, v.view_of())
+                if opts.compute_sha256 { sha.update(v.view_of()) }
+                raw_batch.push(v)
+                off += got
+                b_cnt += 1
+            }
+            if raw_batch.is_empty() { break }
+
+            let bw = if raw_batch.len() < plan.workers { raw_batch.len() } else { plan.workers }
+            let comp_batch = std.tasks.for_n_bounded(raw_batch.len(), bw, |k| {
+                let sc = std.compress.zstd.CompressScratch.new()
+                let out_v: Vec<u8> = Vec.with_capacity(raw_batch[k].len() / 2 + 128)
+                let _ = std.compress.zstd.compress_with_scratch_into(raw_batch[k].view_of(), mut sc, mut out_v)
+                out_v
+            })
+
+            for k in 0..comp_batch.len() {
+                let cv = comp_batch[k].view_of()
+                try { std.sys.Fs.write_all(fd, cv)? } catch {
+                    e => return .Err("Write Zstd frame failed: $e")
+                }
+                frame_meta.push((cv.len(), raw_batch[k].len()))
+                written_comp += cv.len()
+                cursor += cv.len()
+            }
+        }
+
+        if plan.write_seek_table && frame_meta.len() >= 2 {
+            let seek_tbl = build_zstd_seek_table(frame_meta.view_of())
+            try { std.sys.Fs.write_all(fd, seek_tbl.view_of())? } catch {
+                e => return .Err("Write Zstd seek table failed: $e")
+            }
+            written_comp += seek_tbl.len()
+            cursor += seek_tbl.len()
+        }
+    }
+
+    let sha_hex = if opts.compute_sha256 { hex_of_32(sha.finish()) } else { "" }
+
+    // Backpatch exact CRC-32 and ZIP64 sizes in Local File Header
+    let crc_b = std.bytes.Bytes.with_capacity(4)
+    crc_b.push_u32_le(crc)
+    let _ = try { std.sys.Fs.write_at(fd, local_off + 14, crc_b.view_of())? } catch {
+        e => return .Err("Backpatch CRC failed: $e")
+    }
+    let z64_patch = std.bytes.Bytes.with_capacity(16)
+    z64_patch.push_u64_le(uncomp_sz)
+    z64_patch.push_u64_le(written_comp)
+    let _ = try { std.sys.Fs.write_at(fd, extra_file_off + 4, z64_patch.view_of())? } catch {
+        e => return .Err("Backpatch ZIP64 sizes failed: $e")
+    }
+
+    .Ok((ZipEntryInfo {
+        path: clean_name.clone(),
+        method: chosen_method,
+        crc32: crc,
+        comp_size: written_comp,
+        uncomp_size: uncomp_sz,
+        local_offset: local_off,
+        mtime_unix: item.mtime_unix,
+        ext_attrs: 0x0000_0020,
+        is_dir: false,
+        is_symlink: false,
+        is_zip64: true,
+        sha256_hex: sha_hex,
+    }, false))
+}
+
+/// Adaptive Hybrid Parallel ZIP64 Pack:
+///   - Small files (`< plan.small_file_threshold`) packed in RAM-bounded parallel waves
+///   - Large files (`>= plan.small_file_threshold`) packed with multi-core independent Zstd frames + seek table
+///   - Atomic `.zrqtmp` -> rename publish with full cleanup on cancellation/failure
+pub fn create_zip64_hybrid(
+    src_dir: str,
+    dest_zip: str,
+    opts: ZipCreateOptions,
+    cfg: ParallelConfig,
+    include_rel: (str) -> bool,
+    ctrl: HybridControl
+) -> Result<ArchiveSummary, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let all_items: Vec<WalkItem> = []
+    walk_tree(src_dir, "", opts.follow_symlinks, mut all_items)?
+
+    let items: Vec<WalkItem> = Vec.with_capacity(all_items.len())
+    let clean_names: Vec<str> = Vec.with_capacity(all_items.len())
+    let total_bytes: u64 = 0
+    for it in all_items {
+        if include_rel(it.rel_path) {
+            let cn = normalize_member_path(it.rel_path, it.is_dir)?
+            total_bytes += it.size
+            items.push(WalkItem {
+                rel_path: it.rel_path.clone(),
+                full_path: it.full_path.clone(),
+                is_dir: it.is_dir,
+                size: it.size,
+                mtime_unix: it.mtime_unix,
+            })
+            clean_names.push(cn)
+        }
+    }
+
+    let total_entries = items.len()
+    ctrl.entries_total.store(total_entries, .Relaxed)
+    ctrl.bytes_total.store(total_bytes, .Relaxed)
+    let plan = resolve_execution_plan(cfg, std.tasks.Tasks.width(), false, total_bytes, total_entries)
+
+    let par_dst = parent_dir(dest_zip)
+    if !par_dst.is_empty() {
+        try { std.sys.Fs.make_dir_all(par_dst)? } catch {
+            e => return .Err("Cannot create destination parent dir $par_dst: $e")
+        }
+    }
+
+    let tmp_path = "$dest_zip.zrqtmp"
+    let cleanup_tmp = false
+    defer {
+        if cleanup_tmp { let _ = try std.sys.Fs.remove(tmp_path) }
+    }
+
+    let records: Vec<ZipEntryInfo> = Vec.with_capacity(total_entries)
+    let cursor: u64 = 0
+    let bytes_done: u64 = 0
+    let dirs_written: u64 = 0
+    let stored_cnt: u64 = 0
+    let comp_cnt: u64 = 0
+    let total_comp: u64 = 0
+    let used_z64 = opts.force_zip64
+
+    // Partition into dirs, small files, and large files (preserves deterministic ordering within groups)
+    let dir_indices: Vec<u64> = []
+    let small_indices: Vec<u64> = []
+    let large_indices: Vec<u64> = []
+    for i in 0..total_entries {
+        if items[i].is_dir { dir_indices.push(i) }
+        else if items[i].size >= plan.small_file_threshold { large_indices.push(i) }
+        else { small_indices.push(i) }
+    }
+
+    let write_res: Result<bool, str> = {
+        let fd = try { std.sys.Fs.open(tmp_path, .Truncate)? } catch {
+            e => return .Err("Cannot create temp archive $tmp_path: $e")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let hdr_buf = std.bytes.Bytes.with_capacity(256)
+        let was_cancelled = false
+
+        // 1. Write directory entries
+        for idx in dir_indices {
+            if ctrl.is_cancelled() { was_cancelled = true; break }
+            let it = items[idx]
+            let cn = clean_names[idx]
+            let empty_slice: Vec<u8> = []
+            let (loff, z64) = write_lfh_and_payload(
+                fd, mut cursor, cn, it.mtime_unix, ZIP_METHOD_STORE, 0, 0, empty_slice.view_of(), true, opts.force_zip64, mut hdr_buf
+            )?
+            if z64 { used_z64 = true }
+            dirs_written += 1
+            records.push(ZipEntryInfo {
+                path: cn.clone(),
+                method: ZIP_METHOD_STORE,
+                crc32: 0,
+                comp_size: 0,
+                uncomp_size: 0,
+                local_offset: loff,
+                mtime_unix: it.mtime_unix,
+                ext_attrs: 0x0000_0010,
+                is_dir: true,
+                is_symlink: false,
+                is_zip64: z64,
+                sha256_hex: "",
+            })
+        }
+
+        // 2. Pack small files in RAM-bounded parallel waves
+        let s_pos: u64 = 0
+        while s_pos < small_indices.len() && !was_cancelled {
+            if ctrl.is_cancelled() { was_cancelled = true; break }
+            let wave: Vec<u64> = []
+            let wave_bytes: u64 = 0
+            while s_pos < small_indices.len() && wave.len() < 256 {
+                let ii = small_indices[s_pos]
+                if !wave.is_empty() && wave_bytes + items[ii].size > plan.small_wave_max_bytes { break }
+                wave.push(ii)
+                wave_bytes += items[ii].size
+                s_pos += 1
+            }
+
+            let bw = if wave.len() < plan.workers { wave.len() } else { plan.workers }
+            let packed_wave: Vec<PackedSmallResult> = if plan.sequential_io {
+                // HDD mode: read wave files sequentially first, then compress in parallel!
+                let raw_files: Vec<Vec<u8>> = Vec.with_capacity(wave.len())
+                for k in 0..wave.len() {
+                    let it = items[wave[k]]
+                    let rb = std.bytes.Bytes.with_capacity(it.size)
+                    try { std.sys.Fs.read_into(it.full_path, mut rb)? } catch {
+                        e => { cleanup_tmp = true; return .Err("HDD read failed on ${it.full_path}: $e") }
+                    }
+                    raw_files.push(std.bytes.Bytes.into_vec(move rb))
+                }
+                std.tasks.for_n_bounded(wave.len(), bw, |k| {
+                    let ii = wave[k]
+                    let it = items[ii]
+                    let cn = clean_names[ii]
+                    let plain = raw_files[k].view_of()
+                    let crc = std.hash.crc32(plain)
+                    let sha_h = if opts.compute_sha256 { sha256_bytes_hex(plain) } else { "" }
+                    let want_store = opts.method == ZIP_METHOD_STORE
+                        || plain.is_empty()
+                        || (opts.smart_store && should_store_uncompressed(cn, plain))
+                    if want_store {
+                        let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                        if !plain.is_empty() { out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len()) }
+                        PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                    } else if opts.method == ZIP_METHOD_ZSTD {
+                        let sc = std.compress.zstd.CompressScratch.new()
+                        let cbuf: Vec<u8> = []
+                        let _ = std.compress.zstd.compress_with_scratch_into(plain, mut sc, mut cbuf)
+                        if opts.smart_store && cbuf.len() >= plain.len() {
+                            let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                            out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len())
+                            PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                        } else {
+                            PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_ZSTD, crc32: crc, uncomp_size: plain.len(), payload: cbuf, sha256_hex: sha_h, err: "" }
+                        }
+                    } else {
+                        let sc = std.compress.deflate.CompressScratch.new()
+                        let cbuf: Vec<u8> = []
+                        let _ = std.compress.deflate.deflate_level_with_scratch_into(plain, opts.deflate_level, mut sc, mut cbuf)
+                        if opts.smart_store && cbuf.len() >= plain.len() {
+                            let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                            out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len())
+                            PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                        } else {
+                            PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_DEFLATE, crc32: crc, uncomp_size: plain.len(), payload: cbuf, sha256_hex: sha_h, err: "" }
+                        }
+                    }
+                })
+            } else {
+                // SSD mode: persistent per-wave workers with reused scratch buffers read + compress in parallel!
+                let wlen = wave.len()
+                let buckets = std.tasks.run_workers(bw, |wid| {
+                    let out_b: Vec<(u64, PackedSmallResult)> = []
+                    let def_sc = std.compress.deflate.CompressScratch.new()
+                    let zstd_sc = std.compress.zstd.CompressScratch.new()
+                    let rbuf = std.bytes.Bytes.with_capacity(65536)
+                    let k = wid
+                    while k < wlen {
+                        let ii = wave[k]
+                        let it = items[ii]
+                        let cn = clean_names[ii]
+                        rbuf.clear()
+                        let r_ok: Result<(), str> = try { std.sys.Fs.read_into(it.full_path, mut rbuf)?; .Ok(()) } catch {
+                            e => .Err("Read failed on ${it.full_path}: $e")
+                        }
+                        let res = match r_ok {
+                            .Err(err) => PackedSmallResult { ok: false, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: 0, crc32: 0, uncomp_size: 0, payload: [], sha256_hex: "", err }
+                            .Ok(_) => {
+                                let plain = rbuf.view_of()
+                                let crc = std.hash.crc32(plain)
+                                let sha_h = if opts.compute_sha256 { sha256_bytes_hex(plain) } else { "" }
+                                let want_store = opts.method == ZIP_METHOD_STORE
+                                    || plain.is_empty()
+                                    || (opts.smart_store && should_store_uncompressed(cn, plain))
+                                if want_store {
+                                    let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                                    if !plain.is_empty() { out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len()) }
+                                    PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                                } else if opts.method == ZIP_METHOD_ZSTD {
+                                    let cbuf: Vec<u8> = []
+                                    let _ = std.compress.zstd.compress_with_scratch_into(plain, mut zstd_sc, mut cbuf)
+                                    if opts.smart_store && cbuf.len() >= plain.len() {
+                                        let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                                        out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len())
+                                        PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                                    } else {
+                                        PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_ZSTD, crc32: crc, uncomp_size: plain.len(), payload: cbuf, sha256_hex: sha_h, err: "" }
+                                    }
+                                } else {
+                                    let cbuf: Vec<u8> = []
+                                    let _ = std.compress.deflate.deflate_level_with_scratch_into(plain, opts.deflate_level, mut def_sc, mut cbuf)
+                                    if opts.smart_store && cbuf.len() >= plain.len() {
+                                        let out_v: Vec<u8> = Vec.with_capacity(plain.len())
+                                        out_v.reserve_u8(plain.len()); out_v.items.copy_from_slice(0, plain, 0, plain.len())
+                                        PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_STORE, crc32: crc, uncomp_size: plain.len(), payload: out_v, sha256_hex: sha_h, err: "" }
+                                    } else {
+                                        PackedSmallResult { ok: true, item_idx: ii, clean_name: cn.clone(), mtime_unix: it.mtime_unix, method: ZIP_METHOD_DEFLATE, crc32: crc, uncomp_size: plain.len(), payload: cbuf, sha256_hex: sha_h, err: "" }
+                                    }
+                                }
+                            }
+                        }
+                        out_b.push((k, res))
+                        k += bw
+                    }
+                    out_b
+                })
+                let ordered: Vec<PackedSmallResult> = Vec.with_capacity(wlen)
+                for _ in 0..wlen { ordered.push(PackedSmallResult { ok: false, item_idx: 0, clean_name: "", mtime_unix: 0, method: 0, crc32: 0, uncomp_size: 0, payload: [], sha256_hex: "", err: "missing" }) }
+                for bi in 0..buckets.len() {
+                    for pi in 0..buckets[bi].len() {
+                        let k = buckets[bi][pi].0
+                        if k < wlen {
+                            ordered[k] = PackedSmallResult {
+                                ok: buckets[bi][pi].1.ok,
+                                item_idx: buckets[bi][pi].1.item_idx,
+                                clean_name: buckets[bi][pi].1.clean_name.clone(),
+                                mtime_unix: buckets[bi][pi].1.mtime_unix,
+                                method: buckets[bi][pi].1.method,
+                                crc32: buckets[bi][pi].1.crc32,
+                                uncomp_size: buckets[bi][pi].1.uncomp_size,
+                                payload: std.mem.take(mut buckets[bi][pi].1.payload),
+                                sha256_hex: buckets[bi][pi].1.sha256_hex.clone(),
+                                err: buckets[bi][pi].1.err.clone(),
+                            }
+                        }
+                    }
+                }
+                ordered
+            }
+
+            // Write completed wave sequentially to archive fd
+            for r in packed_wave {
+                if !r.ok { cleanup_tmp = true; return .Err(r.err.clone()) }
+                let (loff, z64) = write_lfh_and_payload(
+                    fd, mut cursor, r.clean_name, r.mtime_unix, r.method, r.crc32, r.uncomp_size, r.payload.view_of(), false, opts.force_zip64, mut hdr_buf
+                )?
+                if z64 { used_z64 = true }
+                if r.method == ZIP_METHOD_STORE { stored_cnt += 1 } else { comp_cnt += 1 }
+                bytes_done += r.uncomp_size
+                total_comp += r.payload.len()
+                records.push(ZipEntryInfo {
+                    path: r.clean_name.clone(),
+                    method: r.method,
+                    crc32: r.crc32,
+                    comp_size: r.payload.len(),
+                    uncomp_size: r.uncomp_size,
+                    local_offset: loff,
+                    mtime_unix: r.mtime_unix,
+                    ext_attrs: 0x0000_0020,
+                    is_dir: false,
+                    is_symlink: false,
+                    is_zip64: z64,
+                    sha256_hex: r.sha256_hex.clone(),
+                })
+            }
+            ctrl.entries_done.store(records.len(), .Relaxed)
+            ctrl.bytes_done.store(bytes_done, .Relaxed)
+        }
+
+        // 3. Pack large files with multi-frame parallel Zstd + seek table (or streaming Store)
+        for idx in large_indices {
+            if was_cancelled || ctrl.is_cancelled() { was_cancelled = true; break }
+            let it = items[idx]
+            let cn = clean_names[idx]
+            let (rec, c_flag) = pack_large_file_framed(fd, mut cursor, it, cn.clone(), opts, plan, mut hdr_buf, ctrl.cancelled)?
+            if c_flag { was_cancelled = true; break }
+            if rec.is_zip64 { used_z64 = true }
+            if rec.method == ZIP_METHOD_STORE { stored_cnt += 1 } else { comp_cnt += 1 }
+            bytes_done += rec.uncomp_size
+            total_comp += rec.comp_size
+            records.push(rec)
+            ctrl.entries_done.store(records.len(), .Relaxed)
+            ctrl.bytes_done.store(bytes_done, .Relaxed)
+        }
+
+        if was_cancelled {
+            .Ok(true)
+        } else {
+            let cd_offset = cursor
+            let cd_size: u64 = 0
+            for rec in records {
+                let name_bytes = std.bytes.of_str(rec.path)
+                let need_z64_sz = opts.force_zip64 || rec.uncomp_size >= ZIP64_LIMIT_U32 || rec.comp_size >= ZIP64_LIMIT_U32
+                let need_z64_off = opts.force_zip64 || rec.local_offset >= ZIP64_LIMIT_U32
+                let extra = build_extra_fields(need_z64_sz, need_z64_off, rec.uncomp_size, rec.comp_size, rec.local_offset, rec.mtime_unix, false)
+                let (dos_time, dos_date) = unix_to_dos_datetime(rec.mtime_unix)
+                let ver_needed: u16 = if need_z64_sz || need_z64_off { 45 } else if rec.method == ZIP_METHOD_ZSTD { 63 } else { 20 }
+
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x02014b50)
+                hdr_buf.push_u16_le(0x003F)
+                hdr_buf.push_u16_le(ver_needed)
+                hdr_buf.push_u16_le(0x0800)
+                hdr_buf.push_u16_le(rec.method)
+                hdr_buf.push_u16_le(dos_time)
+                hdr_buf.push_u16_le(dos_date)
+                hdr_buf.push_u32_le(rec.crc32)
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { rec.comp_size.to_u32() })
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { rec.uncomp_size.to_u32() })
+                hdr_buf.push_u16_le(name_bytes.len().to_u16())
+                hdr_buf.push_u16_le(extra.len().to_u16())
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u32_le(rec.ext_attrs)
+                hdr_buf.push_u32_le(if need_z64_off { 0xFFFF_FFFF } else { rec.local_offset.to_u32() })
+                hdr_buf.push_bytes(name_bytes.view_of())
+                hdr_buf.push_bytes(extra.view_of())
+
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write CDH failed: $e") }
+                }
+                cd_size += hdr_buf.len()
+                cursor += hdr_buf.len()
+            }
+
+            let n_rec = records.len()
+            let need_z64_eocd = opts.force_zip64 || n_rec >= ZIP64_LIMIT_U16 || cd_size >= ZIP64_LIMIT_U32 || cd_offset >= ZIP64_LIMIT_U32
+            if need_z64_eocd {
+                used_z64 = true
+                let z64_eocd_off = cursor
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x06064b50)
+                hdr_buf.push_u64_le(44)
+                hdr_buf.push_u16_le(0x003F)
+                hdr_buf.push_u16_le(45)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u64_le(n_rec)
+                hdr_buf.push_u64_le(n_rec)
+                hdr_buf.push_u64_le(cd_size)
+                hdr_buf.push_u64_le(cd_offset)
+                hdr_buf.push_u32_le(0x07064b50)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u64_le(z64_eocd_off)
+                hdr_buf.push_u32_le(1)
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write ZIP64 EOCD failed: $e") }
+                }
+                cursor += hdr_buf.len()
+            }
+
+            hdr_buf.clear()
+            hdr_buf.push_u32_le(0x06054b50)
+            hdr_buf.push_u16_le(0)
+            hdr_buf.push_u16_le(0)
+            hdr_buf.push_u16_le(if n_rec >= ZIP64_LIMIT_U16 { 0xFFFF } else { n_rec.to_u16() })
+            hdr_buf.push_u16_le(if n_rec >= ZIP64_LIMIT_U16 { 0xFFFF } else { n_rec.to_u16() })
+            hdr_buf.push_u32_le(if cd_size >= ZIP64_LIMIT_U32 { 0xFFFF_FFFF } else { cd_size.to_u32() })
+            hdr_buf.push_u32_le(if cd_offset >= ZIP64_LIMIT_U32 { 0xFFFF_FFFF } else { cd_offset.to_u32() })
+            hdr_buf.push_u16_le(0)
+            try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                e => { cleanup_tmp = true; return .Err("Write EOCD failed: $e") }
+            }
+            cursor += hdr_buf.len()
+            .Ok(false)
+        }
+    }
+
+    let cancelled = write_res?
+    if cancelled {
+        cleanup_tmp = true
+        let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+        return .Ok(ArchiveSummary {
+            archive_path: dest_zip.clone(),
+            entries_written: records.len(),
+            dirs_written,
+            stored_uncompressed: stored_cnt,
+            compressed_entries: comp_cnt,
+            total_uncompressed: bytes_done,
+            total_compressed: total_comp,
+            archive_bytes: cursor,
+            used_zip64: used_z64,
+            elapsed_ms: elapsed,
+            cancelled: true,
+            members: records,
+        })
+    }
+
+    let _ = try std.sys.Fs.remove(dest_zip)
+    try { std.sys.Fs.rename(tmp_path, dest_zip)? } catch {
+        e => { cleanup_tmp = true; return .Err("Atomic rename $tmp_path -> $dest_zip failed: $e") }
+    }
+
+    ctrl.entries_done.store(total_entries, .Relaxed)
+    ctrl.bytes_done.store(bytes_done, .Relaxed)
+
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(ArchiveSummary {
+        archive_path: dest_zip.clone(),
+        entries_written: records.len(),
+        dirs_written,
+        stored_uncompressed: stored_cnt,
+        compressed_entries: comp_cnt,
+        total_uncompressed: bytes_done,
+        total_compressed: total_comp,
+        archive_bytes: cursor,
+        used_zip64: used_z64,
+        elapsed_ms: elapsed,
+        cancelled: false,
+        members: records,
+    })
+}
+
+// ============================================================================
+// Adaptive Hybrid Parallel ZIP64 Extract & Verify (with Inline SHA-256!)
+// ============================================================================
+
+priv struct SmallWorkerStats {
+    files_done: u64
+    bytes_done: u64
+    sha_verified: u64
+    err: str
+}
+
+priv struct SmallDecodedWaveItem {
+    ok: bool
+    target: str
+    mtime_unix: i64
+    bytes: Vec<u8>
+    sha_checked: bool
+    err: str
+}
+
+/// Core adaptive hybrid extract / verify engine.
+/// When `expected_hashes` is non-empty (e.g. during Game Hibernation Restore), verifies exact
+/// SHA-256 + uncompressed size IN MEMORY on decoded bytes with ZERO redundant disk re-read!
+pub fn extract_or_verify_zip64_hybrid(
+    archive_path: str,
+    dest_dir: str,
+    write_files: bool,
+    limits: ExtractLimits,
+    cfg: ParallelConfig,
+    expected_hashes: Map<str, (u64, str)>,
+    ctrl: HybridControl
+) -> Result<(ExtractSummary, u64), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let entries = list_zip64(archive_path, limits.max_entries)?
+
+    // Pre-flight validation pass BEFORE creating a single output file
+    let total_uncomp: u64 = 0
+    let clean_paths: Vec<str> = Vec.with_capacity(entries.len())
+    let is_dirs: Vec<bool> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_symlink && limits.reject_symlinks {
+            return .Err("Blocked symlink/reparse entry in archive: ${e.path}")
+        }
+        let norm = normalize_member_path(e.path, e.is_dir)?
+        if !e.is_dir {
+            if limits.reject_executables && is_executable_ext(path_ext_lower(norm)) {
+                return .Err("Blocked executable entry in archive: $norm")
+            }
+            check_extract_bounds(limits, i, total_uncomp, e.comp_size, e.uncomp_size)?
+            if expected_hashes.lookup(norm) is .Some((exp_sz, _)) {
+                if e.uncomp_size != exp_sz {
+                    return .Err("Declared size mismatch for $norm: receipt expects $exp_sz, archive has ${e.uncomp_size}")
+                }
+            }
+            total_uncomp += e.uncomp_size
+        }
+        clean_paths.push(norm)
+        is_dirs.push(e.is_dir)
+    }
+    validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+
+    ctrl.entries_total.store(entries.len(), .Relaxed)
+    ctrl.bytes_total.store(total_uncomp, .Relaxed)
+    let plan = resolve_execution_plan(cfg, std.tasks.Tasks.width(), true, total_uncomp, entries.len())
+
+    // Upfront containment & directory validation (prevents symlink/junction escapes and concurrent mkdir races!)
+    let dirs_done: u64 = 0
+    if write_files {
+        let dest_root_real = ensure_safe_dest_root(dest_dir)?
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let _ = ensure_safe_extract_path(dest_root_real, dest_dir, clean_paths[i], e.is_dir, limits.overwrite_existing)?
+            if e.is_dir { dirs_done += 1 }
+        }
+    } else {
+        for e in entries { if e.is_dir { dirs_done += 1 } }
+    }
+
+    // Separate small vs large file indices, sorted by ascending `local_offset` for cache/platter locality
+    let small_idx: Vec<u64> = []
+    let large_idx: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].is_dir { continue }
+        if entries[i].uncomp_size >= plan.small_file_threshold {
+            large_idx.push(i)
+        } else {
+            small_idx.push(i)
+        }
+    }
+    small_idx.sort_by { a, b =>
+        if entries[a].local_offset < entries[b].local_offset { .Less }
+        else if entries[a].local_offset > entries[b].local_offset { .Greater }
+        else { .Equal }
+    }
+    large_idx.sort_by { a, b =>
+        if entries[a].local_offset < entries[b].local_offset { .Less }
+        else if entries[a].local_offset > entries[b].local_offset { .Greater }
+        else { .Equal }
+    }
+
+    // Pre-extract expected sha256 strings indexed parallel to `entries` so parallel workers
+    // only borrow a simple `Vec<str>` (zero Map lookup or lock overhead in hot worker loops!).
+    let exp_shas: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        match expected_hashes.lookup(clean_paths[i]) {
+            .Some((_, h)) => exp_shas.push(h.clone())
+            .None => exp_shas.push("")
+        }
+    }
+
+    let main_fd = try { std.sys.Fs.open(archive_path, .Read)? } catch {
+        err => return .Err("Cannot open archive $archive_path: $err")
+    }
+    defer std.sys.Fs.close_quiet(move main_fd)
+    let fsize = try { std.sys.Fs.size(main_fd)? } catch {
+        err => return .Err("Cannot stat archive: $err")
+    }
+
+    let files_done: u64 = 0
+    let bytes_done: u64 = 0
+    let sha_verified: u64 = 0
+    let cancelled = false
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Small Files (< small_file_threshold) — Parallel Whole-File Path
+    // ------------------------------------------------------------------------
+    if !small_idx.is_empty() {
+        if ctrl.is_cancelled() {
+            cancelled = true
+        } else if plan.sequential_io {
+            // HDD mode: sequential wave read -> parallel decode+hash -> sequential wave write!
+            let s_pos: u64 = 0
+            while s_pos < small_idx.len() && !cancelled {
+                if ctrl.is_cancelled() { cancelled = true; break }
+                let wave: Vec<u64> = []
+                let wave_uncomp: u64 = 0
+                while s_pos < small_idx.len() && wave.len() < 256 {
+                    let ei = small_idx[s_pos]
+                    if !wave.is_empty() && wave_uncomp + entries[ei].uncomp_size > plan.small_wave_max_bytes { break }
+                    wave.push(ei)
+                    wave_uncomp += entries[ei].uncomp_size
+                    s_pos += 1
+                }
+
+                // Stage 1: strictly sequential archive reads in ascending local_offset order
+                let raw_wave: Vec<Vec<u8>> = Vec.with_capacity(wave.len())
+                for ei in wave {
+                    let e = entries[ei]
+                    let data_off = validate_local_header_and_data_off(main_fd, fsize, e)?
+                    let rb = std.bytes.Bytes.with_capacity(e.comp_size)
+                    if e.comp_size > 0 {
+                        let got = try { std.sys.Fs.read_at(main_fd, data_off, e.comp_size, mut rb)? } catch {
+                            err => return .Err("HDD read failed for ${e.path}: $err")
+                        }
+                        if got != e.comp_size { return .Err("Truncated payload for ${e.path}") }
+                    }
+                    raw_wave.push(std.bytes.Bytes.into_vec(move rb))
+                }
+
+                // Stage 2: parallel decode + CRC-32 + SHA-256 across CPU workers
+                let bw = if wave.len() < plan.workers { wave.len() } else { plan.workers }
+                let decoded_wave = std.tasks.for_n_bounded(wave.len(), bw, |k| {
+                    let ei = wave[k]
+                    let e = entries[ei]
+                    let target = if write_files { join_win_path(dest_dir, clean_paths[ei]) } else { "" }
+                    let raw = raw_wave[k].view_of()
+                    let out_v: Vec<u8> = Vec.with_capacity(e.uncomp_size)
+                    let dec_ok: Result<(), str> = if e.method == ZIP_METHOD_STORE {
+                        if raw.len() != e.uncomp_size { .Err("Stored size mismatch for ${e.path}") }
+                        else {
+                            if !raw.is_empty() { out_v.reserve_u8(raw.len()); out_v.items.copy_from_slice(0, raw, 0, raw.len()) }
+                            .Ok(())
+                        }
+                    } else if e.method == ZIP_METHOD_DEFLATE {
+                        let sc = std.compress.deflate.InflateScratch.new()
+                        let dopts = std.compress.deflate.Options { max_out: e.uncomp_size, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS }
+                        try {
+                            let n = std.compress.deflate.inflate_with_scratch_into(raw, dopts, mut sc, mut out_v)?
+                            if n != e.uncomp_size { .Err("Inflated size mismatch in ${e.path}") } else { .Ok(()) }
+                        } catch { err => .Err("Deflate corruption in ${e.path}: $err") }
+                    } else if e.method == ZIP_METHOD_ZSTD {
+                        let sc = std.compress.zstd.DecompressScratch.new()
+                        try {
+                            let n = std.compress.zstd.decompress_with_scratch_into(raw, e.uncomp_size, mut sc, mut out_v)?
+                            if n != e.uncomp_size { .Err("Zstd decoded size mismatch in ${e.path}") } else { .Ok(()) }
+                        } catch { err => .Err("Zstd corruption in ${e.path}: $err") }
+                    } else {
+                        .Err("Unsupported method ${e.method} in ${e.path}")
+                    }
+                    match dec_ok {
+                        .Err(err) => SmallDecodedWaveItem { ok: false, target, mtime_unix: e.mtime_unix, bytes: [], sha_checked: false, err }
+                        .Ok(_) => {
+                            let crc = std.hash.crc32(out_v.view_of())
+                            if crc != e.crc32 {
+                                SmallDecodedWaveItem { ok: false, target, mtime_unix: e.mtime_unix, bytes: [], sha_checked: false, err: "CRC-32 mismatch in ${e.path}" }
+                            } else {
+                                let exp = exp_shas[ei]
+                                if !exp.is_empty() {
+                                    let act = sha256_bytes_hex(out_v.view_of())
+                                    if act != exp {
+                                        SmallDecodedWaveItem { ok: false, target, mtime_unix: e.mtime_unix, bytes: [], sha_checked: false, err: "SHA-256 mismatch in ${e.path}" }
+                                    } else {
+                                        SmallDecodedWaveItem { ok: true, target, mtime_unix: e.mtime_unix, bytes: if write_files { out_v } else { [] }, sha_checked: true, err: "" }
+                                    }
+                                } else {
+                                    SmallDecodedWaveItem { ok: true, target, mtime_unix: e.mtime_unix, bytes: if write_files { out_v } else { [] }, sha_checked: false, err: "" }
+                                }
+                            }
+                        }
+                    }
+                })
+
+                // Stage 3: strictly sequential disk writes for verified wave
+                for k in 0..decoded_wave.len() {
+                    let dw = decoded_wave[k]
+                    if !dw.ok { return .Err(dw.err.clone()) }
+                    if write_files {
+                        write_bytes_target(dw.target, dw.bytes.view_of(), plan.atomic_output_files)?
+                        if dw.mtime_unix > 0 {
+                            let ts = std.time.Timestamp { ns: dw.mtime_unix * 1_000_000_000 }
+                            let _ = try std.sys.Fs.set_times(dw.target, .Omit, .At { value: ts })
+                        }
+                    }
+                    files_done += 1
+                    bytes_done += entries[wave[k]].uncomp_size
+                    if dw.sha_checked { sha_verified += 1 }
+                }
+                ctrl.entries_done.store(files_done + dirs_done, .Relaxed)
+                ctrl.bytes_done.store(bytes_done, .Relaxed)
+            }
+        } else {
+            // SSD mode: persistent worker pool with dynamic Atomic work stealing,
+            // 1 read-only archive fd per worker, and reused per-worker scratch buffers!
+            let eff_w = if write_files {
+                if plan.io_concurrency < small_idx.len() { plan.io_concurrency } else { small_idx.len() }
+            } else {
+                if plan.workers < small_idx.len() { plan.workers } else { small_idx.len() }
+            }
+            let next_pos = std.sync.Atomic.new<u64>(0)
+            let abort_flag = std.sync.Atomic.new<u64>(0)
+            let n_small = small_idx.len()
+
+            let stats = std.tasks.run_workers(eff_w, |_wid| {
+                let wfd_res: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(archive_path, .Read)?) } catch {
+                    err => .Err("Worker cannot open $archive_path: $err")
+                }
+                let wfd = match wfd_res {
+                    .Ok(f) => f
+                    .Err(err) => {
+                        abort_flag.store(1, .Release)
+                        return SmallWorkerStats { files_done: 0, bytes_done: 0, sha_verified: 0, err }
+                    }
+                }
+                defer std.sys.Fs.close_quiet(move wfd)
+
+                let def_sc = std.compress.deflate.InflateScratch.new()
+                let zstd_sc = std.compress.zstd.DecompressScratch.new()
+                let raw_buf = std.bytes.Bytes.with_capacity(65536)
+                let out_buf: Vec<u8> = Vec.with_capacity(65536)
+
+                let loc_files: u64 = 0
+                let loc_bytes: u64 = 0
+                let loc_sha: u64 = 0
+                let loc_err = ""
+
+                while abort_flag.load(.Acquire) == 0 && !ctrl.is_cancelled() {
+                    let pos = next_pos.fetch_add(1, .AcqRel)
+                    if pos >= n_small { break }
+                    let ei = small_idx[pos]
+                    let e = entries[ei]
+
+                    let dec_r = decode_member_payload(wfd, fsize, e, mut def_sc, mut zstd_sc, mut raw_buf, mut out_buf)
+                    if dec_r is .Err(err) {
+                        loc_err = err
+                        abort_flag.store(1, .Release)
+                        break
+                    }
+
+                    let exp = exp_shas[ei]
+                    if !exp.is_empty() {
+                        let actual_sha = sha256_bytes_hex(out_buf.view_of())
+                        if actual_sha != exp {
+                            loc_err = "SHA-256 mismatch in ${e.path}: expected $exp, got $actual_sha"
+                            abort_flag.store(1, .Release)
+                            break
+                        }
+                        loc_sha += 1
+                    }
+
+                    if write_files {
+                        let target = join_win_path(dest_dir, clean_paths[ei])
+                        let wr = write_bytes_target(target, out_buf.view_of(), plan.atomic_output_files)
+                        if wr is .Err(err) {
+                            loc_err = err
+                            abort_flag.store(1, .Release)
+                            break
+                        }
+                        if e.mtime_unix > 0 {
+                            let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+                            let _ = try std.sys.Fs.set_times(target, .Omit, .At { value: ts })
+                        }
+                    }
+
+                    loc_files += 1
+                    loc_bytes += e.uncomp_size
+                    let _ = ctrl.entries_done.fetch_add(1, .Relaxed)
+                    let _ = ctrl.bytes_done.fetch_add(e.uncomp_size, .Relaxed)
+                }
+
+                SmallWorkerStats { files_done: loc_files, bytes_done: loc_bytes, sha_verified: loc_sha, err: loc_err }
+            })
+
+            for st in stats {
+                if !st.err.is_empty() { return .Err(st.err.clone()) }
+                files_done += st.files_done
+                bytes_done += st.bytes_done
+                sha_verified += st.sha_verified
+            }
+            if ctrl.is_cancelled() { cancelled = true }
+            ctrl.entries_done.store(files_done + dirs_done, .Relaxed)
+            ctrl.bytes_done.store(bytes_done, .Relaxed)
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Large Files (>= small_file_threshold)
+    //   - Multiple large files on SSD: LPT-scheduled parallel streaming workers
+    //     (parallelizes Zstd decode AND SHA-256 AND disk writes with bounded ~10 MiB/worker RAM!)
+    //   - Single huge file or HDD: parallel multi-frame seekable Zstd (or streaming fallback)
+    // ------------------------------------------------------------------------
+    if !large_idx.is_empty() && !cancelled {
+        let multi_large_ssd = !plan.sequential_io && large_idx.len() >= 2 && plan.workers >= 2
+        if multi_large_ssd {
+            // Longest-Processing-Time-First (largest uncompressed file starts first to avoid tail stragglers!)
+            large_idx.sort_by { a, b =>
+                if entries[a].uncomp_size > entries[b].uncomp_size { .Less }
+                else if entries[a].uncomp_size < entries[b].uncomp_size { .Greater }
+                else { .Equal }
+            }
+            let eff_lw = if write_files {
+                if plan.io_concurrency < large_idx.len() { plan.io_concurrency } else { large_idx.len() }
+            } else {
+                if plan.workers < large_idx.len() { plan.workers } else { large_idx.len() }
+            }
+            let next_lpos = std.sync.Atomic.new<u64>(0)
+            let labort = std.sync.Atomic.new<u64>(0)
+            let n_large = large_idx.len()
+
+            let lstats = std.tasks.run_workers(eff_lw, |_wid| {
+                let wfd_res: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(archive_path, .Read)?) } catch {
+                    err => .Err("Large worker cannot open $archive_path: $err")
+                }
+                let wfd = match wfd_res {
+                    .Ok(f) => f
+                    .Err(err) => {
+                        labort.store(1, .Release)
+                        return SmallWorkerStats { files_done: 0, bytes_done: 0, sha_verified: 0, err }
+                    }
+                }
+                defer std.sys.Fs.close_quiet(move wfd)
+
+                let lf: u64 = 0
+                let lb: u64 = 0
+                let ls: u64 = 0
+                let lerr = ""
+                while labort.load(.Acquire) == 0 && !ctrl.is_cancelled() {
+                    let pos = next_lpos.fetch_add(1, .AcqRel)
+                    if pos >= n_large { break }
+                    let ei = large_idx[pos]
+                    let e = entries[ei]
+                    let target = if write_files { join_win_path(dest_dir, clean_paths[ei]) } else { "" }
+                    let exp = exp_shas[ei]
+                    let res = decode_large_entry_streaming(
+                        wfd, fsize, e, target, write_files, plan.atomic_output_files, exp, ctrl.cancelled
+                    )
+                    match res {
+                        .Err(err) => { lerr = err; labort.store(1, .Release); break }
+                        .Ok(was_c) => {
+                            if was_c { break }
+                            lf += 1
+                            lb += e.uncomp_size
+                            if !exp.is_empty() { ls += 1 }
+                            let _ = ctrl.entries_done.fetch_add(1, .Relaxed)
+                            let _ = ctrl.bytes_done.fetch_add(e.uncomp_size, .Relaxed)
+                        }
+                    }
+                }
+                SmallWorkerStats { files_done: lf, bytes_done: lb, sha_verified: ls, err: lerr }
+            })
+
+            for st in lstats {
+                if !st.err.is_empty() { return .Err(st.err.clone()) }
+                files_done += st.files_done
+                bytes_done += st.bytes_done
+                sha_verified += st.sha_verified
+            }
+            if ctrl.is_cancelled() { cancelled = true }
+        } else {
+            for ei in large_idx {
+                if cancelled || ctrl.is_cancelled() { cancelled = true; break }
+                let e = entries[ei]
+                let rel = clean_paths[ei]
+                let target = if write_files { join_win_path(dest_dir, rel) } else { "" }
+                let exp = exp_shas[ei]
+
+                let data_off = validate_local_header_and_data_off(main_fd, fsize, e)?
+                let used_seekable = false
+                let was_c = false
+
+                if e.method == ZIP_METHOD_ZSTD && plan.workers > 1 {
+                    if parse_zstd_seek_table(main_fd, data_off, e.comp_size, e.uncomp_size) is .Some(sframes) {
+                        used_seekable = true
+                        was_c = decode_large_zstd_seekable_parallel(
+                            archive_path, e, sframes.view_of(), target, write_files, plan, exp, ctrl.cancelled
+                        )?
+                    }
+                }
+                if !used_seekable {
+                    was_c = decode_large_entry_streaming(
+                        main_fd, fsize, e, target, write_files, plan.atomic_output_files, exp, ctrl.cancelled
+                    )?
+                }
+
+                if was_c { cancelled = true; break }
+                files_done += 1
+                bytes_done += e.uncomp_size
+                if !exp.is_empty() { sha_verified += 1 }
+                ctrl.entries_done.store(files_done + dirs_done, .Relaxed)
+                ctrl.bytes_done.store(bytes_done, .Relaxed)
+            }
+        }
+    }
+
+    if !cancelled {
+        ctrl.entries_done.store(entries.len(), .Relaxed)
+        ctrl.bytes_done.store(bytes_done, .Relaxed)
+    }
+
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok((ExtractSummary {
+        archive_path: archive_path.clone(),
+        dest_dir: dest_dir.clone(),
+        files_extracted: files_done,
+        dirs_created: dirs_done,
+        bytes_written: bytes_done,
+        crc_verified: files_done,
+        elapsed_ms: elapsed,
+        cancelled,
+    }, sha_verified))
+}
+
+pub fn extract_zip64_hybrid(
+    archive_path: str,
+    dest_dir: str,
+    limits: ExtractLimits,
+    cfg: ParallelConfig,
+    ctrl: HybridControl
+) -> Result<ExtractSummary, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let empty_hashes = Map.new<str, (u64, str)>()
+    let (sum, _) = extract_or_verify_zip64_hybrid(
+        archive_path, dest_dir, true, limits, cfg, empty_hashes, ctrl
+    )?
+    .Ok(sum)
+}
+
+pub fn verify_zip64_hybrid(
+    archive_path: str,
+    limits: ExtractLimits,
+    cfg: ParallelConfig
+) -> Result<ExtractSummary, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let empty_hashes = Map.new<str, (u64, str)>()
+    let ctrl = HybridControl.new()
+    let (sum, _) = extract_or_verify_zip64_hybrid(
+        archive_path, "", false, limits, cfg, empty_hashes, ctrl
+    )?
+    .Ok(sum)
+}

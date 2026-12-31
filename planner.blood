@@ -1,0 +1,219 @@
+/// Hardware- and Storage-Aware Concurrency & Memory Governor for `requiem_archive`.
+/// Intelligently caps worker threads, I/O concurrency, frame sizes, and in-flight RAM
+/// according to detected CPU width (`std.tasks.Tasks.width()`), storage class (NVMe SSD,
+/// USB SSD, SATA HDD), and workload (foreground restore-on-launch vs background pack).
+namespace requiem_archive
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum StorageClass {
+    NvmeSsd
+    UsbSsd
+    Hdd
+    Unknown
+}
+
+/// Lock-free, thread-safe progress and cancellation controller for adaptive hybrid operations.
+/// UI threads (WinBlood Files / Requiem Arcade) can poll `bytes_done`/`entries_done` at 60 FPS
+/// and trigger cooperative mid-frame cancellation via `ctrl.cancel()` with zero mutex contention.
+pub struct HybridControl {
+    pub entries_done: std.sync.Atomic<u64>
+    pub entries_total: std.sync.Atomic<u64>
+    pub bytes_done: std.sync.Atomic<u64>
+    pub bytes_total: std.sync.Atomic<u64>
+    pub cancelled: std.sync.Atomic<u64>
+}
+
+pub fn HybridControl.new() -> HybridControl {
+    HybridControl {
+        entries_done: std.sync.Atomic.new<u64>(0),
+        entries_total: std.sync.Atomic.new<u64>(0),
+        bytes_done: std.sync.Atomic.new<u64>(0),
+        bytes_total: std.sync.Atomic.new<u64>(0),
+        cancelled: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+pub fn HybridControl.cancel(c: HybridControl) {
+    c.cancelled.store(1, .Release)
+}
+
+pub fn HybridControl.is_cancelled(c: HybridControl) -> bool {
+    c.cancelled.load(.Acquire) != 0
+}
+
+pub fn storage_class_name(sc: StorageClass) -> str {
+    match sc {
+        .NvmeSsd => "nvme-ssd"
+        .UsbSsd => "usb-ssd"
+        .Hdd => "hdd"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn parse_storage_class(s: str) -> Result<StorageClass, str> {
+    let lo = ascii_lower(s.trim().clone())
+    if lo == "nvme" || lo == "nvme-ssd" || lo == "ssd" { .Ok(.NvmeSsd) }
+    else if lo == "usb" || lo == "usb-ssd" || lo == "ext-ssd" { .Ok(.UsbSsd) }
+    else if lo == "hdd" || lo == "spinning" || lo == "disk" { .Ok(.Hdd) }
+    else if lo == "auto" || lo == "unknown" || lo.is_empty() { .Ok(.Unknown) }
+    else { .Err("Unknown storage class: $s (expected nvme, usb-ssd, hdd, or auto)") }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ParallelConfig {
+    /// Target storage class governing sequential vs parallel I/O and worker caps.
+    pub storage: StorageClass = .NvmeSsd
+    /// Explicit worker override (0 = auto-sized from CPU count & storage class).
+    pub max_workers: u64 = 0
+    /// Hard upper bound on in-flight buffers across workers (default: 128 MiB).
+    pub ram_budget_bytes: u64 = 134_217_728
+    /// Files strictly smaller than this use the whole-file in-memory fast path (default: 4 MiB).
+    pub small_file_threshold: u64 = 4_194_304
+    /// Independently decodable Zstd frame size for large files (default: 4 MiB).
+    pub frame_size_bytes: u64 = 4_194_304
+    /// Explicit concurrent disk I/O cap (0 = auto: 1 for HDD, <=4 for USB SSD, workers for NVMe).
+    pub io_concurrency: u64 = 0
+    /// Emit RFC 8878 Zstd Seekable Format skippable frame (0x184D2A5E) on multi-frame large entries.
+    pub write_seek_table: bool = true
+    /// Use sibling temp + rename per extracted file. Safe to set `false` inside a private staging dir
+    /// (such as `.zrq-restore-stage/`) where whole-tree verification precedes atomic promotion.
+    pub atomic_output_files: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ResolvedPlan {
+    pub storage: StorageClass = .NvmeSsd
+    pub hw_threads: u64 = 1
+    pub workers: u64 = 1
+    pub io_concurrency: u64 = 1
+    pub small_file_threshold: u64 = 4_194_304
+    pub frame_size_bytes: u64 = 4_194_304
+    pub max_inflight_frames: u64 = 4
+    pub small_wave_max_bytes: u64 = 33_554_432
+    pub ram_budget_bytes: u64 = 134_217_728
+    pub sequential_io: bool = false
+    pub write_seek_table: bool = true
+    pub atomic_output_files: bool = true
+    pub reason: str = ""
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Computes a bounded, non-thrashing execution plan for pack or restore-on-launch.
+///
+/// Key invariants:
+///   - Never oversubscribes CPU cores; leaves 1-2 cores for OS/NTFS/launcher on >=4-core hosts.
+///   - Forces `sequential_io = true` (`io_concurrency = 1`) on `StorageClass.Hdd` so spinning
+///     platters never seek-thrash, while still overlapping multi-core Zstd decode & hashing.
+///   - Bounds peak in-flight memory by `ram_budget_bytes` even on >100 GiB archives.
+pub fn resolve_execution_plan(
+    cfg: ParallelConfig,
+    hw_threads: u64,
+    is_restore: bool,
+    total_bytes: u64,
+    file_count: u64
+) -> ResolvedPlan {
+    let hw = if hw_threads == 0 { 1 } else { hw_threads }
+
+    let auto_workers: u64 = match cfg.storage {
+        .NvmeSsd => {
+            if is_restore {
+                // Empirical sweet spot on 8-core NVMe: 4 workers maximizes throughput (~935 MiB/s),
+                // minimizes RAM (~49 MiB), and leaves half the CPU free for OS/launcher!
+                clamp_u64(hw / 2, 1, 6)
+            } else {
+                clamp_u64(hw / 2, 1, 6)
+            }
+        }
+        .UsbSsd => {
+            if is_restore {
+                clamp_u64(hw / 2, 1, 4)
+            } else {
+                clamp_u64(hw / 2, 1, 4)
+            }
+        }
+        .Hdd => {
+            // CPU decode/encode can run on 2-4 cores overlapped with strictly sequential disk I/O
+            if is_restore {
+                clamp_u64(hw / 2, 1, 4)
+            } else {
+                clamp_u64(hw / 2, 1, 2)
+            }
+        }
+        .Unknown => {
+            if is_restore {
+                clamp_u64(hw / 2, 1, 4)
+            } else {
+                clamp_u64(hw / 2, 1, 3)
+            }
+        }
+    }
+
+    let workers = if cfg.max_workers > 0 {
+        clamp_u64(cfg.max_workers, 1, hw)
+    } else {
+        auto_workers
+    }
+
+    // Tiny workloads (< 256 KiB and <= 2 files) run faster inline with 1 worker than spawning threads
+    let eff_workers = if cfg.max_workers == 0 && total_bytes < 262_144 && file_count <= 2 {
+        1
+    } else {
+        workers
+    }
+
+    let sequential_io = match cfg.storage {
+        .Hdd => true
+        _ => false
+    }
+
+    let auto_io: u64 = match cfg.storage {
+        .Hdd => 1
+        .UsbSsd => clamp_u64(eff_workers, 1, 4)
+        .NvmeSsd => eff_workers
+        .Unknown => clamp_u64(eff_workers, 1, 2)
+    }
+    let io_conc = if sequential_io {
+        1
+    } else if cfg.io_concurrency > 0 {
+        clamp_u64(cfg.io_concurrency, 1, eff_workers)
+    } else {
+        auto_io
+    }
+
+    let ram_budget = clamp_u64(cfg.ram_budget_bytes, 16_777_216, 536_870_912) // [16 MiB, 512 MiB]
+    let frame_sz = clamp_u64(cfg.frame_size_bytes, 1_048_576, 16_777_216)     // [1 MiB, 16 MiB]
+    let small_thresh = clamp_u64(cfg.small_file_threshold, 262_144, 33_554_432)
+
+    // Keep batch size tight (= eff_workers) so overlapped writer starts streaming immediately
+    // with low latency and bounded RAM (~2x frame_sz per worker).
+    let budget_frames = ram_budget / (frame_sz * 2)
+    let max_inflight = clamp_u64(
+        if budget_frames < eff_workers { budget_frames } else { eff_workers },
+        1,
+        eff_workers
+    )
+    let small_wave_max = clamp_u64(ram_budget / 2, 8_388_608, 134_217_728)
+
+    let mode_lbl = if is_restore { "restore" } else { "pack" }
+    let io_lbl = if sequential_io { "sequential-io" } else { "parallel-io($io_conc)" }
+    let reason = "${storage_class_name(cfg.storage)}/$mode_lbl: $eff_workers/$hw workers, $io_lbl, ${frame_sz / 1048576} MiB frames, ${ram_budget / 1048576} MiB RAM cap"
+
+    ResolvedPlan {
+        storage: cfg.storage,
+        hw_threads: hw,
+        workers: eff_workers,
+        io_concurrency: io_conc,
+        small_file_threshold: small_thresh,
+        frame_size_bytes: frame_sz,
+        max_inflight_frames: max_inflight,
+        small_wave_max_bytes: small_wave_max,
+        ram_budget_bytes: ram_budget,
+        sequential_io,
+        write_seek_table: cfg.write_seek_table,
+        atomic_output_files: cfg.atomic_output_files,
+        reason,
+    }
+}

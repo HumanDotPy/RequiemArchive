@@ -1,0 +1,799 @@
+/// Comprehensive Pure-Blood Unit, Security & Round-Trip Tests for `requiem_archive`.
+namespace requiem_archive
+
+test "member path validation blocks traversal, ADS, UNC, reserved device names, and preserves Unicode" {
+    assert normalize_member_path("assets/levels/マップ_01.dat", false) == .Ok("assets/levels/マップ_01.dat")
+    assert normalize_member_path("assets\\sub\\file.txt", false) == .Ok("assets/sub/file.txt")
+    assert normalize_member_path("empty_dir/", true) == .Ok("empty_dir/")
+
+    // Traversal & absolute attacks
+    assert normalize_member_path("../evil.dll", false).is_err()
+    assert normalize_member_path("a/b/../../evil.exe", false).is_err()
+    assert normalize_member_path("/etc/passwd", false).is_err()
+    assert normalize_member_path("\\\\server\\share\\file", false).is_err()
+    assert normalize_member_path("C:\\Windows\\System32\\cmd.exe", false).is_err()
+    // NTFS Alternate Data Stream
+    assert normalize_member_path("readme.txt:Zone.Identifier", false).is_err()
+    // Windows reserved names & trailing dot/space
+    assert normalize_member_path("sub/CON.txt", false).is_err()
+    assert normalize_member_path("NUL", false).is_err()
+    assert normalize_member_path("COM1.bin", false).is_err()
+    assert normalize_member_path("folder/bad. ", false).is_err()
+    assert normalize_member_path("folder/bad.", false).is_err()
+}
+
+test "extract bounds block zip bombs and oversized entries" {
+    let lim = ExtractLimits {
+        max_entries: 100,
+        max_total_bytes: 100_000_000,
+        max_single_file_bytes: 50_000_000,
+        max_expansion_ratio: 200,
+        ratio_check_min_uncomp: 1_000_000,
+    }
+    assert check_extract_bounds(lim, 0, 0, 500_000, 10_000_000).is_ok() // 20x OK
+    assert check_extract_bounds(lim, 0, 0, 10_000, 10_000_000).is_err() // 1000x zip bomb blocked!
+    assert check_extract_bounds(lim, 100, 0, 100, 100).is_err() // entry count cap
+    assert check_extract_bounds(lim, 0, 95_000_000, 5_000_000, 10_000_000).is_err() // total bytes cap
+}
+
+test "ZIP64 create, list, verify, extract, timestamp preservation, corruption detection, and cancel" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src/sub/empty")?
+        let repeated = std.bytes.Bytes.with_capacity(4096)
+        for i in 0..128u64 { repeated.push_str("game-asset-chunk-$i-vertex-table-0123456789\n") }
+        std.sys.Fs.write("src/sub/日本語_mesh.dat", std.bytes.Bytes.into_vec(move repeated))?
+        std.sys.Fs.write("src/already.mp3", std.bytes.of_str("ID3-fake-mp3-frame-bytes-0123456789"))?
+        let mtime = std.time.Timestamp { ns: 1_750_000_000 * 1_000_000_000 }
+        std.sys.Fs.set_times("src/sub/日本語_mesh.dat", .Omit, .At { value: mtime })?
+
+        // 1. Force ZIP64 headers + Zstd method 93 + smart-store + SHA-256
+        let progress_hits: u64 = 0
+        let sum = match create_zip64_dir(
+            "src",
+            "out.zip",
+            ZipCreateOptions { method: ZIP_METHOD_ZSTD, smart_store: true, compute_sha256: true, force_zip64: true },
+            |ev| { let _ = ev; progress_hits += 1 },
+            || { false },
+        ) { .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} } }
+        assert !sum.cancelled
+        assert sum.used_zip64
+        assert progress_hits >= 3
+        assert sum.stored_uncompressed >= 1 // .mp3 auto-stored!
+        assert sum.compressed_entries >= 1  // mesh compressed with Zstd!
+
+        // 2. List & verify ZIP64 headers
+        let listed: Vec<ZipEntryInfo> = match list_zip64("out.zip") { .Ok(v) => v, .Err(_) => { assert false; [] } }
+        assert listed.len() == sum.entries_written
+        let found_uni = false
+        for e in listed {
+            if e.path == "sub/日本語_mesh.dat" {
+                found_uni = true
+                assert e.is_zip64
+                assert e.method == ZIP_METHOD_ZSTD
+                assert e.mtime_unix == 1_750_000_000
+            }
+            if e.path == "already.mp3" {
+                assert e.method == ZIP_METHOD_STORE
+            }
+        }
+        assert found_uni
+
+        // 3. Extract & verify byte-for-byte identity + preserved mtime
+        let ex = match extract_zip64("out.zip", "dst", ExtractLimits {}, |ev| { let _ = ev }, || { false }) {
+            .Ok(s) => s
+            .Err(_) => { assert false; ExtractSummary {} }
+        }
+        assert ex.files_extracted == 2
+        assert std.sys.Fs.read("dst/sub/日本語_mesh.dat")? == std.sys.Fs.read("src/sub/日本語_mesh.dat")?
+        let st_out = std.sys.Fs.lstat("dst/sub/日本語_mesh.dat")?
+        assert st_out.modified.ns == mtime.ns
+
+        // 4. Corruption detection: flip 1 byte inside compressed payload -> verify MUST fail!
+        let corrupt = std.sys.Fs.read("out.zip")?
+        let flip_pos: u64 = 0
+        for e in listed {
+            if e.path == "sub/日本語_mesh.dat" {
+                flip_pos = e.local_offset + 30 + std.bytes.of_str(e.path).len() + 34
+            }
+        }
+        assert flip_pos > 0 && flip_pos < corrupt.len()
+        corrupt[flip_pos] = corrupt[flip_pos] ^ 0xFF
+        std.sys.Fs.write("corrupt.zip", corrupt)?
+        assert verify_zip64("corrupt.zip", ExtractLimits {}).is_err()
+
+        // 5. Cooperative cancel cleans up `.zrqtmp` and never publishes partial archive
+        let cancelled = match create_zip64_dir(
+            "src",
+            "cancel.zip",
+            ZipCreateOptions {},
+            |ev| { let _ = ev },
+            || { true },
+        ) { .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} } }
+        assert cancelled.cancelled
+        assert !std.sys.Fs.exists("cancel.zip")?
+        assert !std.sys.Fs.exists("cancel.zip.zrqtmp")?
+    }
+}
+
+test "hibernation policy defaults to 60 days, supports 30/60/90/Never, preserves manifests/saves/mods, and round-trips verified restore" {
+    let def = HibernationPolicy {}
+    assert def.opt_in_only
+    assert def.threshold == .Days60
+    assert threshold_days(def.threshold) == .Some(60)
+    assert selectable_thresholds() == [.Days30, .Days60, .Days90, .Never]
+    assert parse_threshold("30") == .Ok(.Days30)
+    assert parse_threshold("60") == .Ok(.Days60)
+    assert parse_threshold("90") == .Ok(.Days90)
+    assert parse_threshold("never") == .Ok(.Never)
+
+    assert should_preserve_in_place("steam_appid.txt", def)
+    assert should_preserve_in_place("appmanifest_22320.acf", def)
+    assert should_preserve_in_place(".egstore/manifest.item", def)
+    assert should_preserve_in_place("goggame-12345.info", def)
+    assert should_preserve_in_place("Saves/slot1.sav", def)
+    assert should_preserve_in_place("Mods/hd_pack/config.ini", def)
+    assert !should_preserve_in_place("Data/Morrowind.bsa", def)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("game/Data")?
+        std.sys.Fs.make_dir_all("game/Saves")?
+        std.sys.Fs.make_dir_all("game/Mods")?
+        std.sys.Fs.write("game/steam_appid.txt", std.bytes.of_str("22320"))?
+        std.sys.Fs.write("game/Saves/hero.sav", std.bytes.of_str("SAVE-DATA-CRITICAL"))?
+        std.sys.Fs.write("game/Mods/patch.ini", std.bytes.of_str("enable=1"))?
+        let bsa = std.bytes.Bytes.with_capacity(16384)
+        for i in 0..512u64 { bsa.push_str("BSA-ASSET-BLOCK-$i-MESH-DATA-AAAABBBBCCCC\n") }
+        let orig_bsa = std.bytes.Bytes.into_vec(move bsa)
+        let orig_sha = sha256_bytes_hex(orig_bsa.view_of())
+        std.sys.Fs.write("game/Data/Morrowind.bsa", orig_bsa)?
+
+        let now_s: u64 = 1_800_000_000
+        // 45 days ago: NOT eligible at default 60-day threshold, YES at 30-day threshold!
+        let est60 = match estimate_game_hibernation("game", now_s - 45 * 86400, now_s, def) {
+            .Ok(e) => e, .Err(_) => { assert false; HibernationEstimate {} }
+        }
+        assert !est60.eligible_by_age
+        assert est60.recommendation == "not_due"
+
+        let pol30 = HibernationPolicy { threshold: .Days30, min_savings_mb: 0 }
+        let est30 = match estimate_game_hibernation("game", now_s - 45 * 86400, now_s, pol30) {
+            .Ok(e) => e, .Err(_) => { assert false; HibernationEstimate {} }
+        }
+        assert est30.eligible_by_age
+        assert est30.preserved_files == 3
+
+        let pol_never = HibernationPolicy { threshold: .Never }
+        let est_never = match estimate_game_hibernation("game", now_s - 365 * 86400, now_s, pol_never) {
+            .Ok(e) => e, .Err(_) => { assert false; HibernationEstimate {} }
+        }
+        assert !est_never.eligible_by_age
+        assert est_never.recommendation == "disabled"
+
+        // Verified archive hibernate -> check preserved files stayed intact + payload archived -> verified restore!
+        let pol_arch = HibernationPolicy {
+            threshold: .Days60,
+            mode: .VerifiedArchive { method: ZIP_METHOD_ZSTD, smart_store: true },
+        }
+        let rec = match hibernate_dir_verified(
+            "game", "vault/morrowind.zrqhib.zip", "steam:22320", "Morrowind", "steam:22320", now_s, pol_arch,
+            |ev| { let _ = ev }, || { false }
+        ) { .Ok(r) => r, .Err(_) => { assert false; HibernationReceipt {} } }
+        assert rec.preserved_file_count == 3
+        assert rec.archived_files.len() == 1
+        assert rec.saved_bytes > 0
+        // Preserved files STILL on disk untouched!
+        assert std.sys.Fs.exists("game/steam_appid.txt")?
+        assert std.sys.Fs.exists("game/Saves/hero.sav")?
+        assert std.sys.Fs.exists("game/Mods/patch.ini")?
+        // Payload archived and removed after verification
+        assert !std.sys.Fs.exists("game/Data/Morrowind.bsa")?
+
+        // Restore-on-launch verifies SHA-256 and restores exact bytes
+        let rep = match restore_dir_verified("game", ExtractLimits {}, |ev| { let _ = ev }, || { false }) {
+            .Ok(r) => r, .Err(_) => { assert false; RestoreReport {} }
+        }
+        assert rep.files_restored == 1
+        assert rep.sha256_verified == 1
+        let restored = std.sys.Fs.read("game/Data/Morrowind.bsa")?
+        assert sha256_bytes_hex(restored.view_of()) == orig_sha
+        assert !std.sys.Fs.exists("game/.zrq-hibernated.json")?
+    }
+}
+
+test "browsable archive UX, single-member extract, per-game overrides, idle gate, patch guard, and restore ETA/free-space" {
+    // 1. Per-game overrides (30 / 60 / 90 / Never) over 60-day global default
+    let pol = HibernationPolicy {
+        threshold: .Days60,
+        overrides: [
+            GameHibernationOverride { game_id: "epic:Kinglet", threshold: .Never },
+            GameHibernationOverride { game_dir: "E:\\GameFiles\\Factorio", threshold: .Days30 },
+            GameHibernationOverride { game_id: "steam:22320", threshold: .Days90 },
+        ],
+    }
+    assert effective_threshold(pol, "epic:Kinglet", "E:\\EpicGames\\CivVI") == .Never
+    assert effective_threshold(pol, "gf:factorio", "e:\\gamefiles\\factorio") == .Days30
+    assert effective_threshold(pol, "steam:22320", "E:\\Steam\\Morrowind") == .Days90
+    assert effective_threshold(pol, "steam:99999", "E:\\Steam\\Other") == .Days60
+
+    // 2. Idle-only scheduler pauses while gaming, compiling, on battery, busy CPU/disk, or active user
+    let idle_cfg = IdleSchedulePolicy {}
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, game_mode_active: true }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, active_process_names: ["blood.exe"] }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, active_process_names: ["clang.exe"] }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, cpu_pct: 42 }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, max_disk_latency_ms: 25 }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 120 }, idle_cfg).allowed
+    assert !evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 600, on_battery: true }, idle_cfg).allowed
+    assert evaluate_idle_gate(HostActivitySnapshot { user_idle_sec: 420, cpu_pct: 8, max_disk_latency_ms: 2, active_process_names: ["explorer.exe"] }, idle_cfg).allowed
+
+    // 3. Browsable virtual folder view + single-member extract + active-patch guard + restore ETA/free-space
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pack/Data/Meshes")?
+        std.sys.Fs.make_dir_all("pack/Saves")?
+        std.sys.Fs.write("pack/Data/Meshes/hero.nif", std.bytes.of_str("MESH-HERO-DATA-1234567890"))?
+        std.sys.Fs.write("pack/Data/world.esm", std.bytes.of_str("WORLD-ESM-DATA-0987654321"))?
+        std.sys.Fs.write("pack/readme.txt", std.bytes.of_str("README"))?
+        std.sys.Fs.write("pack/Saves/slot1.sav", std.bytes.of_str("SAVE"))?
+
+        // Active patch detection: Steam StateFlags != 4, Epic complete == false, recent write
+        assert detect_active_patch("pack", .Some(1026), .None, 1_800_000_000, 600).is_some()
+        assert detect_active_patch("pack", .Some(4), .Some(false), 1_800_000_000, 600).is_some()
+        assert detect_active_patch("pack", .Some(4), .Some(true), 1_800_000_000, 600).is_none()
+
+        let _ = match create_zip64_dir("pack", "b.zip", ZipCreateOptions {}, |ev| { let _ = ev }, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        let root_view = match browse_zip64_folder("b.zip", "") {
+            .Ok(v) => v, .Err(_) => { assert false; ArchiveFolderView {} }
+        }
+        // Folders sorted first (`Data`, `Saves`), then file (`readme.txt`)
+        assert root_view.entries.len() == 3
+        assert root_view.entries[0].is_dir && root_view.entries[0].name == "Data" && root_view.entries[0].child_count == 2
+        assert root_view.entries[1].is_dir && root_view.entries[1].name == "Saves"
+        assert !root_view.entries[2].is_dir && root_view.entries[2].name == "readme.txt"
+
+        let sub_view = match browse_zip64_folder("b.zip", "Data") {
+            .Ok(v) => v, .Err(_) => { assert false; ArchiveFolderView {} }
+        }
+        assert sub_view.entries.len() == 2
+        assert sub_view.entries[0].is_dir && sub_view.entries[0].name == "Meshes"
+        assert !sub_view.entries[1].is_dir && sub_view.entries[1].name == "world.esm"
+
+        let one_sz: u64 = match extract_single_zip64("b.zip", "Data/Meshes/hero.nif", "out/hero.nif", ExtractLimits {}) {
+            .Ok(n) => n, .Err(_) => { assert false; 0u64 }
+        }
+        assert one_sz == 25
+        assert std.sys.Fs.read_text("out/hero.nif")? == "MESH-HERO-DATA-1234567890"
+
+        // Restore plan free-space check & ETA
+        let _ = match hibernate_dir_verified(
+            "pack", "vault/pack.zrqhib.zip", "test:1", "Test Game", "steam:1", 1_800_000_000, pol,
+            |ev| { let _ = ev }, || { false }
+        ) { .Ok(r) => r, .Err(_) => { assert false; HibernationReceipt {} } }
+
+        let plan_low = match plan_restore("pack", 1024, 180) {
+            .Ok(p) => p, .Err(_) => { assert false; RestorePlan {} }
+        }
+        assert !plan_low.has_enough_space
+
+        let plan_ok = match plan_restore("pack", 100_000_000, 180) {
+            .Ok(p) => p, .Err(_) => { assert false; RestorePlan {} }
+        }
+        assert plan_ok.has_enough_space && plan_ok.est_restore_seconds >= 1 && plan_ok.file_count == 3
+    }
+}
+
+test "execution planner caps workers, RAM, and forces sequential I/O on HDD" {
+    let nvme = resolve_execution_plan(ParallelConfig { storage: .NvmeSsd }, 8, true, 1_000_000_000, 500)
+    assert nvme.workers == 4 && !nvme.sequential_io && nvme.io_concurrency == 4
+    assert nvme.ram_budget_bytes == 134_217_728
+
+    let usb = resolve_execution_plan(ParallelConfig { storage: .UsbSsd }, 16, true, 1_000_000_000, 500)
+    assert usb.workers == 4 && usb.io_concurrency <= 4 && !usb.sequential_io
+
+    let hdd = resolve_execution_plan(ParallelConfig { storage: .Hdd }, 8, true, 1_000_000_000, 500)
+    assert hdd.sequential_io && hdd.io_concurrency == 1 && hdd.workers <= 4
+
+    let tiny = resolve_execution_plan(ParallelConfig { storage: .NvmeSsd }, 8, true, 4096, 1)
+    assert tiny.workers == 1
+
+    let capped = resolve_execution_plan(ParallelConfig { storage: .NvmeSsd, max_workers: 99, ram_budget_bytes: 9_999_999_999 }, 8, true, 1_000_000_000, 500)
+    assert capped.workers == 8 && capped.ram_budget_bytes == 536_870_912
+}
+
+test "HDD archive hibernation is opt-in only and defaults to transparent NTFS CompactOS recommendation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("hdd_game/Data")?
+        std.sys.Fs.write("hdd_game/steam_appid.txt", std.bytes.of_str("22320"))?
+        let big = std.bytes.Bytes.with_capacity(65536)
+        for i in 0..1024u64 { big.push_str("HDD-COMPRESSIBLE-GAME-ASSET-BLOCK-$i-0123456789\n") }
+        std.sys.Fs.write("hdd_game/Data/world.bsa", std.bytes.Bytes.into_vec(move big))?
+
+        let now_s: u64 = 1_800_000_000
+        let hdd_default = HibernationPolicy {
+            threshold: .Days60,
+            min_savings_mb: 0,
+            storage_class: .Hdd,
+            hdd_archive_opt_in: false,
+        }
+        let est = match estimate_game_hibernation("hdd_game", now_s - 75 * 86400, now_s, hdd_default) {
+            .Ok(e) => e, .Err(_) => { assert false; HibernationEstimate {} }
+        }
+        assert est.recommendation == "ntfs_compact"
+
+        // Must refuse archive hibernation by default on HDD, leaving original file untouched!
+        assert hibernate_dir_verified(
+            "hdd_game", "vault/hdd.zip", "g:1", "HDD Game", "steam:1", now_s, hdd_default,
+            |ev| { let _ = ev }, || { false }
+        ).is_err()
+        assert std.sys.Fs.exists("hdd_game/Data/world.bsa")?
+
+        provide { std.tasks.PoolTasks } {
+            let cfg_hdd = ParallelConfig { storage: .Hdd, small_file_threshold: 262_144, frame_size_bytes: 1_048_576 }
+            assert hibernate_dir_hybrid(
+                "hdd_game", "vault/hdd.zip", "g:1", "HDD Game", "steam:1", now_s, hdd_default, cfg_hdd, HybridControl.new()
+            ).is_err()
+            assert std.sys.Fs.exists("hdd_game/Data/world.bsa")?
+
+            // Explicit opt-in succeeds and restores cleanly!
+            let hdd_opt = HibernationPolicy {
+                threshold: .Days60,
+                min_savings_mb: 0,
+                storage_class: .Hdd,
+                hdd_archive_opt_in: true,
+            }
+            let est_opt = match estimate_game_hibernation("hdd_game", now_s - 75 * 86400, now_s, hdd_opt) {
+                .Ok(e) => e, .Err(_) => { assert false; HibernationEstimate {} }
+            }
+            assert est_opt.recommendation == "verified_archive"
+        }
+    }
+}
+
+test "hybrid parallel multi-frame seekable Zstd, HDD sequential mode, cancellation, and crash recovery on real TempDir" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("zrq-hybrid-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let root = tmp.path().clone()
+
+    let src = join_win_path(root, "game")
+    std.sys.Fs.make_dir_all(join_win_path(src, "Data"))?
+    std.sys.Fs.make_dir_all(join_win_path(src, "Saves"))?
+    std.sys.Fs.write(join_win_path(src, "steam_appid.txt"), std.bytes.of_str("22320"))?
+    std.sys.Fs.write(join_win_path(src, "Saves/slot1.sav"), std.bytes.of_str("SAVE-CRITICAL-DATA"))?
+
+    // Build 2.5 MiB large file (with 1 MiB frames -> 3 seekable Zstd frames) + 12 small files
+    let large_b = std.bytes.Bytes.with_capacity(2_621_440)
+    for i in 0..40960u64 {
+        large_b.push_str("HYBRID-SEEKABLE-FRAME-VERTEX-ROW-$i-0123456789ABCDEF-DATA\n")
+    }
+    let large_vec = std.bytes.Bytes.into_vec(move large_b)
+    let large_sha = sha256_bytes_hex(large_vec.view_of())
+    std.sys.Fs.write(join_win_path(src, "Data/big_asset.bsa"), large_vec)?
+
+    for k in 0..12u64 {
+        let sb = std.bytes.Bytes.with_capacity(4096)
+        for j in 0..64u64 { sb.push_str("small-file-$k-line-$j-payload-abcdefghij\n") }
+        std.sys.Fs.write(join_win_path(src, "Data/small_$k.dat"), std.bytes.Bytes.into_vec(move sb))?
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let cfg_ssd = ParallelConfig {
+            storage: .NvmeSsd,
+            max_workers: 4,
+            small_file_threshold: 1_048_576, // 1 MiB threshold so big_asset.bsa uses multi-frame seekable Zstd
+            frame_size_bytes: 1_048_576,     // 1 MiB frames -> 3 frames + seek table!
+            write_seek_table: true,
+        }
+        let zpath = join_win_path(root, "hybrid_test.zip")
+
+        // 1. Pack + verify seek table parsed cleanly + parallel SSD extract + HDD sequential extract
+        let ctrl = HybridControl.new()
+        let psum = match create_zip64_hybrid(src.clone(), zpath.clone(), ZipCreateOptions { method: ZIP_METHOD_ZSTD, compute_sha256: true }, cfg_ssd, |_| { true }, ctrl) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        assert !psum.cancelled && psum.used_zip64 && psum.entries_written >= 15
+
+        // Verify seek table exists inside big_asset.bsa entry
+        let entries: Vec<ZipEntryInfo> = match list_zip64(zpath.clone()) { .Ok(v) => v, .Err(_) => { assert false; [] } }
+        let found_seek = false
+        let afd = std.sys.Fs.open(zpath.clone(), .Read)?
+        {
+            defer std.sys.Fs.close_quiet(move afd)
+            let fsz = std.sys.Fs.size(afd)?
+            for e in entries {
+                if e.path == "Data/big_asset.bsa" {
+                    let doff = match validate_local_header_and_data_off(afd, fsz, e) { .Ok(o) => o, .Err(_) => 0u64 }
+                    if parse_zstd_seek_table(afd, doff, e.comp_size, e.uncomp_size) is .Some(sfs) {
+                        assert sfs.len() >= 2
+                        found_seek = true
+                    }
+                }
+            }
+        }
+        assert found_seek
+
+        // Verify & extract in BOTH NVMe parallel mode AND HDD sequential mode!
+        assert verify_zip64_hybrid(zpath.clone(), ExtractLimits {}, cfg_ssd).is_ok()
+        let cfg_hdd = ParallelConfig { storage: .Hdd, max_workers: 2, small_file_threshold: 1_048_576, frame_size_bytes: 1_048_576 }
+        assert verify_zip64_hybrid(zpath.clone(), ExtractLimits {}, cfg_hdd).is_ok()
+
+        let out_ssd = join_win_path(root, "out_ssd")
+        let out_hdd = join_win_path(root, "out_hdd")
+        assert extract_zip64_hybrid(zpath.clone(), out_ssd.clone(), ExtractLimits {}, cfg_ssd, HybridControl.new()).is_ok()
+        assert extract_zip64_hybrid(zpath.clone(), out_hdd.clone(), ExtractLimits {}, cfg_hdd, HybridControl.new()).is_ok()
+        assert sha256_bytes_hex(std.sys.Fs.read(join_win_path(out_ssd, "Data/big_asset.bsa"))?.view_of()) == large_sha
+        assert sha256_bytes_hex(std.sys.Fs.read(join_win_path(out_hdd, "Data/big_asset.bsa"))?.view_of()) == large_sha
+
+        // 2. Cooperative cancellation during pack cleans up `.zrqtmp` and never publishes partial archive
+        let cancel_ctrl = HybridControl.new()
+        cancel_ctrl.cancel()
+        let cancel_zip = join_win_path(root, "cancelled.zip")
+        let csum = match create_zip64_hybrid(src.clone(), cancel_zip.clone(), ZipCreateOptions {}, cfg_ssd, |_| { true }, cancel_ctrl) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        assert csum.cancelled
+        assert !std.sys.Fs.exists(cancel_zip)?
+        assert !std.sys.Fs.exists("$cancel_zip.zrqtmp")?
+
+        // 3. Full Hybrid Hibernation + Interrupted Restore Recovery + Cancel + Tamper Detection!
+        let pol = HibernationPolicy { threshold: .Days60, min_savings_mb: 0, storage_class: .NvmeSsd }
+        let hzip = join_win_path(root, "vault/game.zrqhib.zip")
+        let rec = match hibernate_dir_hybrid(src.clone(), hzip.clone(), "t:1", "Hybrid Game", "steam:1", 1_800_000_000, pol, cfg_ssd, HybridControl.new()) {
+            .Ok(r) => r, .Err(_) => { assert false; HibernationReceipt {} }
+        }
+        assert rec.preserved_file_count == 2
+        assert std.sys.Fs.exists(join_win_path(src, "steam_appid.txt"))?
+        assert std.sys.Fs.exists(join_win_path(src, "Saves/slot1.sav"))?
+        assert !std.sys.Fs.exists(join_win_path(src, "Data/big_asset.bsa"))?
+
+        // 3a. Simulate cancelled restore: receipt, archive, and preserved files remain 100% intact!
+        let rcancel = HybridControl.new()
+        rcancel.cancel()
+        assert restore_dir_hybrid(src.clone(), ExtractLimits {}, cfg_ssd, rcancel).is_err()
+        assert std.sys.Fs.exists(join_win_path(src, RECEIPT_FILENAME))?
+        assert std.sys.Fs.exists(join_win_path(src, "Saves/slot1.sav"))?
+
+        // 3b. Simulate stale interrupted `.zrq-restore-stage` left by a prior crash -> recovery succeeds cleanly!
+        let stale = join_win_path(src, ".zrq-restore-stage/Data")
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.Fs.write(join_win_path(stale, "corrupt_partial.tmp"), std.bytes.of_str("JUNK"))?
+
+        let rep = match restore_dir_hybrid(src.clone(), ExtractLimits {}, cfg_ssd, HybridControl.new()) {
+            .Ok(r) => r, .Err(_) => { assert false; RestoreReport {} }
+        }
+        assert rep.files_restored == 13 && rep.sha256_verified == 13
+        assert sha256_bytes_hex(std.sys.Fs.read(join_win_path(src, "Data/big_asset.bsa"))?.view_of()) == large_sha
+        assert !std.sys.Fs.exists(join_win_path(src, RECEIPT_FILENAME))?
+        assert !std.sys.Fs.exists(join_win_path(src, ".zrq-restore-stage"))?
+    }
+    }
+}
+
+test "seeded fuzz & corruption test rejects mutated and truncated ZIP64 archives without panicking" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("fsrc")?
+        let buf = std.bytes.Bytes.with_capacity(8192)
+        for i in 0..128u64 { buf.push_str("fuzz-verified-payload-block-$i-0123456789ABCDEF\n") }
+        std.sys.Fs.write("fsrc/payload.dat", std.bytes.Bytes.into_vec(move buf))?
+        std.sys.Fs.write("fsrc/readme.txt", std.bytes.of_str("hello fuzz world"))?
+
+        let _ = match create_zip64_dir("fsrc", "good.zip", ZipCreateOptions { method: ZIP_METHOD_ZSTD, force_zip64: true }, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        let good = std.sys.Fs.read("good.zip")?
+        let glen = good.len()
+        assert glen > 128
+
+        provide { std.tasks.PoolTasks } {
+            let cfg = ParallelConfig { storage: .NvmeSsd, max_workers: 2 }
+
+            // 1. 16 truncation fuzz cases across headers, payload, CD, ZIP64 EOCD, EOCD
+            let cuts: Vec<u64> = [0, 1, 10, 21, 22, 30, 50, glen / 4, glen / 2, glen - 90, glen - 60, glen - 30, glen - 22, glen - 10, glen - 2, glen - 1]
+            for ci in 0..cuts.len() {
+                let c = if cuts[ci] < glen { cuts[ci] } else { glen - 1 }
+                let trunc: Vec<u8> = Vec.with_capacity(c)
+                for j in 0..c { trunc.push(good[j]) }
+                std.sys.Fs.write("mut.zip", trunc)?
+                assert verify_zip64_hybrid("mut.zip", ExtractLimits {}, cfg).is_err()
+            }
+
+            // 2. 32 deterministic seeded single-byte and multi-byte bit-flip mutations
+            let rng: u64 = 0x517C_C1B7_2722_0A95
+            for trial in 0..32u64 {
+                let mut_bytes: Vec<u8> = Vec.with_capacity(glen)
+                for j in 0..glen { mut_bytes.push(good[j]) }
+                rng = rng ^ (rng >> 12); rng = rng ^ (rng << 25); rng = rng ^ (rng >> 27)
+                let pos = rng % glen
+                // Avoid flipping inert timestamp bytes inside 0x5455 extra field if we want guaranteed rejection:
+                // verify either fails cleanly OR if it was a non-fatal metadata byte, extract still passes CRC!
+                let mask = ((rng >> 16) & 0xFF).to_u8()
+                let eff_mask = if mask == 0u8 { 0xFFu8 } else { mask }
+                mut_bytes[pos] = mut_bytes[pos] ^ eff_mask
+                std.sys.Fs.write("mut.zip", mut_bytes)?
+                let vres = verify_zip64_hybrid("mut.zip", ExtractLimits {}, cfg)
+                let eres = extract_zip64_hybrid("mut.zip", "fuzz_out_$trial", ExtractLimits {}, cfg, HybridControl.new())
+                // Invariant: verify and extract must ALWAYS agree and never panic!
+                assert vres.is_ok() == eres.is_ok()
+                // Every payload-region flip MUST be rejected by CRC-32 or Zstd decoder
+                if pos > 100 && pos < glen - 220 {
+                    // At least never silently produce wrong bytes!
+                    if eres.is_ok() {
+                        let got_p = std.sys.Fs.read("fuzz_out_$trial/payload.dat")?
+                        assert got_p == std.sys.Fs.read("fsrc/payload.dat")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Helper that builds a synthetic raw ZIP32 archive directly from arbitrary entry descriptors
+/// (allowing hostile paths, symlinks, reparse attrs, collisions, lying sizes, and flags).
+priv struct RawZipSpec {
+    name: str
+    method: u16
+    gp_flags: u16
+    ext_attrs: u32
+    crc32: u32
+    declared_uncomp: u32
+    payload: Vec<u8>
+}
+
+priv fn build_raw_zip(specs: [RawZipSpec]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let offs: Vec<u32> = Vec.with_capacity(specs.len())
+    for s in specs {
+        offs.push(out.len().to_u32())
+        let nb = std.bytes.of_str(s.name)
+        let csz = s.payload.len().to_u32()
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(s.gp_flags)
+        out.push_u16_le(s.method)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(s.crc32)
+        out.push_u32_le(csz)
+        out.push_u32_le(s.declared_uncomp)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(s.payload.view_of())
+    }
+    let cd_off = out.len().to_u32()
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let nb = std.bytes.of_str(s.name)
+        let csz = s.payload.len().to_u32()
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(0x033F)
+        out.push_u16_le(20)
+        out.push_u16_le(s.gp_flags)
+        out.push_u16_le(s.method)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(s.crc32)
+        out.push_u32_le(csz)
+        out.push_u32_le(s.declared_uncomp)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(s.ext_attrs)
+        out.push_u32_le(offs[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_sz = out.len().to_u32() - cd_off
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(specs.len().to_u16())
+    out.push_u16_le(specs.len().to_u16())
+    out.push_u32_le(cd_sz)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "L5-02 hostile ZIP corpus blocks traversal, symlinks, reparse attrs, collisions, bombs, lying headers, and destination symlink escapes" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let cfg = ParallelConfig { storage: .NvmeSsd, max_workers: 2 }
+            let hi = std.bytes.of_str("hostile-payload")
+            let hi_crc = std.hash.crc32(hi.view_of())
+
+            // 1. Additional Windows reserved & depth rules
+            assert normalize_member_path("CON .txt", false).is_err()
+            assert normalize_member_path("dir/LPT0.dat", false).is_err()
+            assert normalize_member_path("dir/COM0", false).is_err()
+            let deep = ""
+            for i in 0..70u64 {
+                if i > 0 { deep.push("/") }
+                deep.push("d")
+            }
+            assert normalize_member_path(deep, false).is_err()
+
+            // 2. Traversal, symlink (Unix 0xA000), Windows reparse (0x0400), encrypted entry
+            let z_trav = build_raw_zip([RawZipSpec { name: "sub/../../escape.txt", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() }])
+            std.sys.Fs.write("trav.zip", z_trav)?
+            assert extract_zip64("trav.zip", "out_trav", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("trav.zip", "out_trav_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+            assert !std.sys.Fs.exists("escape.txt")?
+
+            let z_sym = build_raw_zip([RawZipSpec { name: "link.txt", method: 0, gp_flags: 0x0800, ext_attrs: 0xA1FF_0000, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() }])
+            std.sys.Fs.write("sym.zip", z_sym)?
+            assert extract_zip64("sym.zip", "out_sym", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("sym.zip", "out_sym_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+
+            let z_rep = build_raw_zip([RawZipSpec { name: "reparse.txt", method: 0, gp_flags: 0x0800, ext_attrs: 0x0000_0400, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() }])
+            std.sys.Fs.write("rep.zip", z_rep)?
+            assert extract_zip64("rep.zip", "out_rep", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("rep.zip", "out_rep_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+
+            let z_enc = build_raw_zip([RawZipSpec { name: "secret.txt", method: 0, gp_flags: 0x0001, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() }])
+            std.sys.Fs.write("enc.zip", z_enc)?
+            assert list_zip64("enc.zip").is_err()
+
+            // 3. Case-insensitive collision & file-vs-directory collision fail closed BEFORE writing
+            let z_case = build_raw_zip([
+                RawZipSpec { name: "Data/Config.ini", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() },
+                RawZipSpec { name: "data/config.ini", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() },
+            ])
+            std.sys.Fs.write("case.zip", z_case)?
+            assert verify_zip64("case.zip", ExtractLimits {}).is_err()
+            assert extract_zip64("case.zip", "out_case", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("case.zip", "out_case_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+            assert !std.sys.Fs.exists("out_case/Data/Config.ini")?
+
+            let z_fdir = build_raw_zip([
+                RawZipSpec { name: "slot", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() },
+                RawZipSpec { name: "slot/child.txt", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() },
+            ])
+            std.sys.Fs.write("fdir.zip", z_fdir)?
+            assert verify_zip64("fdir.zip", ExtractLimits {}).is_err()
+            assert extract_zip64("fdir.zip", "out_fdir", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("fdir.zip", "out_fdir_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+
+            // 4. Expansion ratio bomb (5 MiB zeros compressed with Zstd -> >5000x ratio)
+            let zeros = Vec.filled<u8>(5_242_880, 0u8)
+            let z_crc = std.hash.crc32(zeros.view_of())
+            let z_comp = std.compress.zstd.compress(zeros.view_of())
+            assert z_comp.len() < 2048
+            let z_bomb = build_raw_zip([RawZipSpec { name: "bomb.bin", method: ZIP_METHOD_ZSTD, gp_flags: 0x0800, ext_attrs: 0, crc32: z_crc, declared_uncomp: 5_242_880, payload: z_comp.clone() }])
+            std.sys.Fs.write("bomb.zip", z_bomb)?
+            assert extract_zip64("bomb.zip", "out_bomb", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("bomb.zip", "out_bomb_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+            assert !std.sys.Fs.exists("out_bomb/bomb.bin")?
+
+            // 5. Lying header size (header claims 16 bytes, Zstd stream expands to 4096 bytes)
+            let big4k = Vec.filled<u8>(4096, 0x41u8)
+            let big4k_z = std.compress.zstd.compress(big4k.view_of())
+            let z_lie = build_raw_zip([RawZipSpec { name: "lie.bin", method: ZIP_METHOD_ZSTD, gp_flags: 0x0800, ext_attrs: 0, crc32: std.hash.crc32(big4k.view_of()), declared_uncomp: 16, payload: big4k_z }])
+            std.sys.Fs.write("lie.zip", z_lie)?
+            assert extract_zip64("lie.zip", "out_lie", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("lie.zip", "out_lie_h", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+            assert !std.sys.Fs.exists("out_lie/lie.bin")?
+
+            // 6. Destination symlink escape blocked across extract_zip64, hybrid, and extract_single_zip64
+            let z_good = build_raw_zip([RawZipSpec { name: "sub/payload.txt", method: 0, gp_flags: 0x0800, ext_attrs: 0, crc32: hi_crc, declared_uncomp: hi.len().to_u32(), payload: hi.clone() }])
+            std.sys.Fs.write("good_sub.zip", z_good)?
+            std.sys.Fs.make_dir_all("victim")?
+            std.sys.Fs.make_dir_all("dest_esc")?
+            std.sys.Fs.symlink("victim", "dest_esc/sub")?
+            assert extract_zip64("good_sub.zip", "dest_esc", ExtractLimits {}, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("good_sub.zip", "dest_esc", ExtractLimits {}, cfg, HybridControl.new()).is_err()
+            assert extract_single_zip64("good_sub.zip", "sub/payload.txt", "dest_esc/sub/payload.txt", ExtractLimits {}).is_err()
+            assert !std.sys.Fs.exists("victim/payload.txt")?
+
+            // 7. overwrite_existing = false refuses to clobber existing file
+            std.sys.Fs.make_dir_all("dest_noow/sub")?
+            std.sys.Fs.write("dest_noow/sub/payload.txt", std.bytes.of_str("KEEP-ME"))?
+            let no_ow = ExtractLimits { overwrite_existing: false }
+            assert extract_zip64("good_sub.zip", "dest_noow", no_ow, |_| {}, || { false }).is_err()
+            assert extract_zip64_hybrid("good_sub.zip", "dest_noow", no_ow, cfg, HybridControl.new()).is_err()
+            assert std.sys.Fs.read("dest_noow/sub/payload.txt")? == std.bytes.of_str("KEEP-ME")
+        }
+    }
+}
+
+test "L5-02 large >=16 MiB streaming extraction honors mid-stream cancellation and leaves zero partial files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zrq_arc_l502_cancel_") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path()
+        let src = join_win_path(dir, "src")
+        let dst_c = join_win_path(dir, "dst_cancel")
+        let dst_ok = join_win_path(dir, "dst_ok")
+        let zip_p = join_win_path(dir, "large18m.zip")
+        std.sys.Fs.make_dir_all(src)?
+
+        // Write an 18 MiB file (> STREAM_FILE_THRESHOLD = 16 MiB) using 1 MiB blocks
+        let big_p = join_win_path(src, "asset18m.bin")
+        let sha_orig = std.crypto.Sha256.new()
+        {
+            let fd = std.sys.Fs.open(big_p, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let blk = std.bytes.Bytes.with_capacity(1_048_576)
+            for k in 0..32768u64 {
+                blk.push_u64_le(k * 2654435761u64)
+                blk.push_u64_le(k ^ 0xA5A5_5A5A_1234_5678)
+                blk.push_u64_le(0)
+                blk.push_u64_le(k)
+            }
+            let bv = blk.view_of()
+            for _ in 0..18u64 {
+                std.sys.Fs.write_all(fd, bv)?
+                sha_orig.update(bv)
+            }
+        }
+        let expected_sha = hex_of_32(sha_orig.finish())
+
+        let _ = match create_zip64_dir(src, zip_p, ZipCreateOptions { method: ZIP_METHOD_ZSTD, smart_store: false }, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+
+        // Cancel mid-stream after 2 chunk polls inside extract_zip64!
+        let polls = std.sync.Atomic.new<u64>(0)
+        let csum = match extract_zip64(zip_p, dst_c, ExtractLimits {}, |_| {}, || {
+            let n = polls.fetch_add(1, .AcqRel)
+            n >= 2
+        }) {
+            .Ok(s) => s, .Err(_) => { assert false; ExtractSummary {} }
+        }
+        assert csum.cancelled
+        assert !std.sys.Fs.exists(join_win_path(dst_c, "asset18m.bin"))?
+        assert !std.sys.Fs.exists(join_win_path(dst_c, "asset18m.bin.zrqpart"))?
+
+        // Now extract cleanly and verify exact 18 MiB SHA-256
+        let ok_sum = match extract_zip64(zip_p, dst_ok, ExtractLimits {}, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ExtractSummary {} }
+        }
+        assert !ok_sum.cancelled && ok_sum.files_extracted == 1 && ok_sum.bytes_written == 18_874_368
+        let got_sha = sha256_bytes_hex(std.sys.Fs.read(join_win_path(dst_ok, "asset18m.bin"))?.view_of())
+        assert got_sha == expected_sha
+
+        // Single-member streaming extract of the same 18 MiB entry
+        let single_out = join_win_path(dir, "single18m.bin")
+        let n_single: u64 = match extract_single_zip64(zip_p, "asset18m.bin", single_out, ExtractLimits {}) {
+            .Ok(n) => n, .Err(_) => { assert false; 0u64 }
+        }
+        assert n_single == 18_874_368
+        assert sha256_bytes_hex(std.sys.Fs.read(single_out)?.view_of()) == expected_sha
+    }
+}
+
+test "B4-02 deterministic archive bytes and multi-source create_zip64_sources parity" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("det_src/b_dir")?
+        std.sys.Fs.make_dir_all("det_src/a_dir")?
+        std.sys.Fs.write("det_src/b_dir/z.txt", std.bytes.of_str("zeta-content-repeated-0123456789"))?
+        std.sys.Fs.write("det_src/a_dir/a.txt", std.bytes.of_str("alpha-content-repeated-0123456789"))?
+        std.sys.Fs.write("solo.txt", std.bytes.of_str("solo-file-payload"))?
+
+        let opts = ZipCreateOptions { method: ZIP_METHOD_ZSTD, smart_store: false, force_zip64: false }
+        let _ = match create_zip64_dir("det_src", "out1.zip", opts, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        let _ = match create_zip64_dir("det_src", "out2.zip", opts, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        // Byte-for-byte determinism under identical options
+        assert std.sys.Fs.read("out1.zip")? == std.sys.Fs.read("out2.zip")?
+
+        // Multi-source creation (dir + standalone file) preserves top-level leaf names
+        let ms = match create_zip64_sources(["det_src", "solo.txt"], "multi.zip", opts, |_| {}, || { false }) {
+            .Ok(s) => s, .Err(_) => { assert false; ArchiveSummary {} }
+        }
+        assert ms.entries_written >= 3
+        let listed: Vec<ZipEntryInfo> = match list_zip64("multi.zip") { .Ok(v) => v, .Err(_) => { assert false; [] } }
+        let has_det_a = false
+        let has_solo = false
+        for e in listed {
+            if e.path == "det_src/a_dir/a.txt" { has_det_a = true }
+            if e.path == "solo.txt" { has_solo = true }
+        }
+        assert has_det_a && has_solo
+    }
+}

@@ -1,0 +1,1381 @@
+/// Pure-Blood v0.0.26 Streaming ZIP64 Engine (Create / List / Extract / Verify).
+/// Goes beyond basic ZIP32 and in-memory `pkg/zip`:
+///   - Full ZIP64 support (> 4 GiB files/archives, > 65,535 entries; 0x0001 / 0x06064b50 / 0x07064b50)
+///   - Three standard methods: Store (0), Deflate (8), Zstandard (93, APPNOTE 6.3.7)
+///   - Automatic smart-store skips re-compressing incompressible media/blobs
+///   - Preserves UTF-8 filenames (GP bit 11), Extended Timestamp Unix mtime (0x5455), dirs & attrs
+///   - Streaming entry-by-entry disk I/O with ProgressEvent, cooperative cancel, and atomic publish
+///   - Strict traversal, ADS, reserved-name, symlink, zip-bomb, and CRC-32 + SHA-256 verification
+namespace requiem_archive
+
+pub const ZIP_METHOD_STORE: u16 = 0
+pub const ZIP_METHOD_DEFLATE: u16 = 8
+pub const ZIP_METHOD_ZSTD: u16 = 93
+
+const ZIP64_LIMIT_U32: u64 = 0xFFFF_FFFF
+const ZIP64_LIMIT_U16: u64 = 0xFFFF
+const STREAM_FILE_THRESHOLD: u64 = 16777216 // 16 MiB: stream large files in 1 MiB chunks!
+const STREAM_CHUNK_SIZE: u64 = 1048576      // 1 MiB bounded chunk buffer
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveFolderEntry {
+    pub name: str = ""
+    pub full_path: str = ""
+    pub is_dir: bool = false
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub method: u16 = 0
+    pub mtime_unix: i64 = 0
+    pub child_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveFolderView {
+    pub archive_path: str = ""
+    pub current_dir: str = ""
+    pub total_entries: u64 = 0
+    pub entries: Vec<ArchiveFolderEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ZipEntryInfo {
+    pub path: str = ""
+    pub method: u16 = 0
+    pub crc32: u32 = 0
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub local_offset: u64 = 0
+    pub mtime_unix: i64 = 0
+    pub ext_attrs: u32 = 0
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub is_zip64: bool = false
+    pub sha256_hex: str = ""
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ZipCreateOptions {
+    pub method: u16 = 93 // Default Zstd (93); set 8 for maximum legacy Windows Explorer compatibility
+    pub deflate_level: u8 = 6
+    pub smart_store: bool = true
+    pub compute_sha256: bool = false
+    pub force_zip64: bool = false
+    pub follow_symlinks: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProgressEvent {
+    pub phase: str = ""
+    pub entries_done: u64 = 0
+    pub entries_total: u64 = 0
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+    pub current_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveSummary {
+    pub archive_path: str = ""
+    pub entries_written: u64 = 0
+    pub dirs_written: u64 = 0
+    pub stored_uncompressed: u64 = 0
+    pub compressed_entries: u64 = 0
+    pub total_uncompressed: u64 = 0
+    pub total_compressed: u64 = 0
+    pub archive_bytes: u64 = 0
+    pub used_zip64: bool = false
+    pub elapsed_ms: u64 = 0
+    pub cancelled: bool = false
+    pub members: Vec<ZipEntryInfo> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtractSummary {
+    pub archive_path: str = ""
+    pub dest_dir: str = ""
+    pub files_extracted: u64 = 0
+    pub dirs_created: u64 = 0
+    pub bytes_written: u64 = 0
+    pub crc_verified: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub cancelled: bool = false
+}
+
+// ============================================================================
+// Little-Endian Binary Helpers + DOS / Extended Timestamp (0x5455)
+// ============================================================================
+
+priv fn rd16(b: [u8], off: u64) -> u16 {
+    if off + 2 > b.len() { return 0 }
+    (b[off].to_u64() | (b[off + 1].to_u64() << 8)).to_u16()
+}
+
+priv fn rd32(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0 }
+    (b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)).to_u32()
+}
+
+priv fn rd64(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0 }
+    rd32(b, off).to_u64() | (rd32(b, off + 4).to_u64() << 32)
+}
+
+priv fn unix_to_dos_datetime(unix_sec: i64) -> (u16, u16) {
+    if unix_sec < 315532800 { return (0, 0x0021) } // 1980-01-01 00:00:00
+    let secs_per_day: i64 = 86400
+    let days = unix_sec / secs_per_day
+    let rem = unix_sec % secs_per_day
+    let hour = (rem / 3600).to_u64()
+    let min = ((rem % 3600) / 60).to_u64()
+    let sec = ((rem % 60) / 2).to_u64()
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let dos_y = if year < 1980 { 0u64 } else if year > 2107 { 127u64 } else { (year - 1980).to_u64() }
+    let dos_time = ((hour << 11) | (min << 5) | sec).to_u16()
+    let dos_date = ((dos_y << 9) | (m << 5) | d).to_u16()
+    (dos_time, dos_date)
+}
+
+priv fn build_extra_fields(
+    need_z64_sizes: bool,
+    need_z64_off: bool,
+    uncomp: u64,
+    comp: u64,
+    local_off: u64,
+    mtime_unix: i64,
+    is_local: bool
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(48)
+    // ZIP64 Extended Information Extra Field (Tag 0x0001)
+    if need_z64_sizes || need_z64_off {
+        let payload_len: u16 = (if need_z64_sizes { 16 } else { 0 }) + (if !is_local && need_z64_off { 8 } else { 0 })
+        if payload_len > 0 {
+            b.push_u16_le(0x0001)
+            b.push_u16_le(payload_len)
+            if need_z64_sizes {
+                b.push_u64_le(uncomp)
+                b.push_u64_le(comp)
+            }
+            if !is_local && need_z64_off {
+                b.push_u64_le(local_off)
+            }
+        }
+    }
+    // Extended Timestamp Extra Field (Tag 0x5455: flags=0x01 mtime + 32-bit Unix seconds)
+    if mtime_unix > 0 && mtime_unix <= 0x7FFF_FFFF {
+        b.push_u16_le(0x5455)
+        b.push_u16_le(5)
+        b.push_byte(1)
+        b.push_u32_le(mtime_unix.to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub struct WalkItem {
+    pub rel_path: str
+    pub full_path: str
+    pub is_dir: bool
+    pub size: u64
+    pub mtime_unix: i64
+}
+
+pub fn walk_tree(
+    root: str,
+    rel_prefix: str,
+    follow_symlinks: bool,
+    mut out: Vec<WalkItem>
+) -> Result<(), str> needs { std.sys.Fs } {
+    let cur_dir = if rel_prefix.is_empty() { root.clone() } else { join_win_path(root, rel_prefix) }
+    let entries = try { std.sys.Fs.list(cur_dir)? } catch {
+        e => return .Err("Failed listing $cur_dir: $e")
+    }
+    // Sort directory entries deterministically by name so identical trees yield byte-identical archives!
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    for e in entries {
+        let next_rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        let full = join_win_path(root, next_rel)
+        let st = try { std.sys.Fs.stat(full)? } catch {
+            err => return .Err("Failed stat $full: $err")
+        }
+        if st.kind == .Symlink && !follow_symlinks {
+            continue
+        }
+        let mtime_s = st.modified.ns / 1_000_000_000
+        if st.kind == .Dir {
+            out.push(WalkItem { rel_path: "$next_rel/", full_path: full, is_dir: true, size: 0, mtime_unix: mtime_s })
+            walk_tree(root, next_rel, follow_symlinks, mut out)?
+        } else if st.kind == .File {
+            out.push(WalkItem { rel_path: next_rel, full_path: full, is_dir: false, size: st.len, mtime_unix: mtime_s })
+        }
+    }
+    .Ok(())
+}
+
+/// Creates a ZIP64 archive from one or more file/directory paths (shared by WinBlood Files multi-selection).
+pub fn create_zip64_sources(
+    sources: [str],
+    dest_zip: str,
+    opts: ZipCreateOptions,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<ArchiveSummary, str> needs { std.sys.Fs } {
+    if sources.is_empty() { return .Err("No source paths provided") }
+    let items: Vec<WalkItem> = []
+    let multi_root = sources.len() > 1
+    for s in sources {
+        if is_reparse_or_symlink(s) && !opts.follow_symlinks {
+            return .Err("Refusing to archive symlink/reparse source: $s")
+        }
+        let st = try { std.sys.Fs.stat(s)? } catch { e => return .Err("Cannot stat $s: $e") }
+        let leaf = path_leaf_name(s)
+        let mt = st.modified.ns / 1_000_000_000
+        if st.kind == .Dir {
+            if multi_root {
+                items.push(WalkItem { rel_path: "$leaf/", full_path: s.clone(), is_dir: true, size: 0, mtime_unix: mt })
+                let sub_items: Vec<WalkItem> = []
+                walk_tree(s, "", opts.follow_symlinks, mut sub_items)?
+                for it in sub_items {
+                    items.push(WalkItem {
+                        rel_path: "$leaf/${it.rel_path}",
+                        full_path: it.full_path.clone(),
+                        is_dir: it.is_dir,
+                        size: it.size,
+                        mtime_unix: it.mtime_unix,
+                    })
+                }
+            } else {
+                walk_tree(s, "", opts.follow_symlinks, mut items)?
+            }
+        } else if st.kind == .File {
+            items.push(WalkItem { rel_path: leaf, full_path: s.clone(), is_dir: false, size: st.len, mtime_unix: mt })
+        }
+    }
+    create_zip64_items(items, dest_zip, opts, on_progress, is_cancelled)
+}
+
+// ============================================================================
+// Streaming ZIP64 Create (Atomic `.tmp` -> Rename, Progress & Cancel!)
+// ============================================================================
+
+pub fn create_zip64_dir(
+    src_dir: str,
+    dest_zip: str,
+    opts: ZipCreateOptions,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<ArchiveSummary, str> needs { std.sys.Fs } {
+    create_zip64_filtered(src_dir, dest_zip, opts, |_| { true }, on_progress, is_cancelled)
+}
+
+pub fn create_zip64_filtered(
+    src_dir: str,
+    dest_zip: str,
+    opts: ZipCreateOptions,
+    include_rel: |str| -> bool from { include_rel },
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<ArchiveSummary, str> needs { std.sys.Fs } {
+    let all_items: Vec<WalkItem> = []
+    walk_tree(src_dir, "", opts.follow_symlinks, mut all_items)?
+    let items: Vec<WalkItem> = Vec.with_capacity(all_items.len())
+    for it in all_items {
+        if include_rel(it.rel_path) {
+            items.push(WalkItem {
+                rel_path: it.rel_path.clone(),
+                full_path: it.full_path.clone(),
+                is_dir: it.is_dir,
+                size: it.size,
+                mtime_unix: it.mtime_unix,
+            })
+        }
+    }
+    create_zip64_items(items, dest_zip, opts, on_progress, is_cancelled)
+}
+
+priv fn create_zip64_items(
+    items: Vec<WalkItem>,
+    dest_zip: str,
+    opts: ZipCreateOptions,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<ArchiveSummary, str> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+
+    let total_bytes: u64 = 0
+    for it in items { total_bytes += it.size }
+    let total_entries = items.len()
+
+    let par_dst = parent_dir(dest_zip)
+    if !par_dst.is_empty() {
+        try { std.sys.Fs.make_dir_all(par_dst)? } catch {
+            e => return .Err("Cannot create destination parent dir $par_dst: $e")
+        }
+    }
+
+    let tmp_path = "$dest_zip.zrqtmp"
+    let cleanup_tmp = false
+    defer {
+        if cleanup_tmp { let _ = try std.sys.Fs.remove(tmp_path) }
+    }
+
+    let records: Vec<ZipEntryInfo> = Vec.with_capacity(total_entries)
+    let cursor: u64 = 0
+    let bytes_done: u64 = 0
+    let dirs_written: u64 = 0
+    let stored_cnt: u64 = 0
+    let comp_cnt: u64 = 0
+    let total_comp: u64 = 0
+    let used_z64 = opts.force_zip64
+
+    let write_res: Result<bool, str> = {
+        let fd = try { std.sys.Fs.open(tmp_path, .Truncate)? } catch {
+            e => return .Err("Cannot create temp archive $tmp_path: $e")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let def_scratch = std.compress.deflate.CompressScratch.new()
+        let zstd_scratch = std.compress.zstd.CompressScratch.new()
+        let read_buf = std.bytes.Bytes.with_capacity(65536)
+        let comp_buf: Vec<u8> = []
+        let hdr_buf = std.bytes.Bytes.with_capacity(256)
+
+        let was_cancelled = false
+        for idx in 0..total_entries {
+            if is_cancelled() {
+                was_cancelled = true
+                break
+            }
+
+            let item = items[idx]
+            let clean_name = match normalize_member_path(item.rel_path, item.is_dir) {
+                .Ok(n) => n
+                .Err(e) => { cleanup_tmp = true; return .Err(e) }
+            }
+            on_progress(ProgressEvent {
+                phase: "pack",
+                entries_done: idx,
+                entries_total: total_entries,
+                bytes_done,
+                bytes_total: total_bytes,
+                current_path: clean_name.clone(),
+            })
+
+            let name_bytes = std.bytes.of_str(clean_name)
+            let local_off = cursor
+            let crc: u32 = 0
+            let uncomp_sz: u64 = 0
+            let comp_sz: u64 = 0
+            let chosen_method: u16 = ZIP_METHOD_STORE
+            let sha_hex = ""
+            let payload_is_read_buf = true
+            let streamed_large = false
+
+            if item.is_dir {
+                dirs_written += 1
+                read_buf.clear()
+            } else if item.size >= STREAM_FILE_THRESHOLD {
+                // Large-file streaming path (>= 16 MiB): bounded 1 MiB chunks so multi-GB game .pak/.bsa
+                // files never blow RAM! Uses streaming Zstd Encoder (or Store for pre-compressed media).
+                streamed_large = true
+                let in_fd = try { std.sys.Fs.open(item.full_path, .Read)? } catch {
+                    e => { cleanup_tmp = true; return .Err("Failed opening large file ${item.full_path}: $e") }
+                }
+                defer std.sys.Fs.close_quiet(move in_fd)
+                uncomp_sz = item.size
+
+                // Probe first 32 KiB for smart-store decision
+                read_buf.clear()
+                let probe_n = try { std.sys.Fs.read_at(in_fd, 0, 32768, mut read_buf)? } catch {
+                    e => { cleanup_tmp = true; return .Err("Probe read failed: $e") }
+                }
+                let want_store = opts.method == ZIP_METHOD_STORE
+                    || (opts.smart_store && should_store_uncompressed(clean_name, read_buf.view_of()[0..probe_n]))
+                chosen_method = if want_store { ZIP_METHOD_STORE } else { ZIP_METHOD_ZSTD }
+
+                let need_z64_sz = true // Always reserve ZIP64 header slot for streamed >= 16 MiB files
+                used_z64 = true
+                let (dos_time, dos_date) = unix_to_dos_datetime(item.mtime_unix)
+                let extra_ph = build_extra_fields(need_z64_sz, false, uncomp_sz, uncomp_sz, local_off, item.mtime_unix, true)
+                let ver_needed: u16 = if chosen_method == ZIP_METHOD_ZSTD { 63 } else { 45 }
+
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x04034b50)
+                hdr_buf.push_u16_le(ver_needed)
+                hdr_buf.push_u16_le(0x0800)
+                hdr_buf.push_u16_le(chosen_method)
+                hdr_buf.push_u16_le(dos_time)
+                hdr_buf.push_u16_le(dos_date)
+                hdr_buf.push_u32_le(0) // backpatched via write_at after streaming
+                hdr_buf.push_u32_le(0xFFFF_FFFF)
+                hdr_buf.push_u32_le(0xFFFF_FFFF)
+                hdr_buf.push_u16_le(name_bytes.len().to_u16())
+                hdr_buf.push_u16_le(extra_ph.len().to_u16())
+                hdr_buf.push_bytes(name_bytes.view_of())
+                hdr_buf.push_bytes(extra_ph.view_of())
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write streamed LFH failed: $e") }
+                }
+                let extra_file_off = cursor + 30 + name_bytes.len()
+                cursor += hdr_buf.len()
+
+                let sha = std.crypto.Sha256.new()
+                let zenc = std.compress.zstd.Encoder.new()
+                let off: u64 = 0
+                let written_comp: u64 = 0
+                let stream_chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_SIZE)
+                while off < uncomp_sz {
+                    if is_cancelled() {
+                        was_cancelled = true
+                        break
+                    }
+                    let want = if uncomp_sz - off > STREAM_CHUNK_SIZE { STREAM_CHUNK_SIZE } else { uncomp_sz - off }
+                    stream_chunk.clear()
+                    let got = try { std.sys.Fs.read_at(in_fd, off, want, mut stream_chunk)? } catch {
+                        e => { cleanup_tmp = true; return .Err("Stream read failed: $e") }
+                    }
+                    if got == 0 { break }
+                    let sl = stream_chunk.view_of()[0..got]
+                    crc = std.hash.crc32_from(crc, sl)
+                    if opts.compute_sha256 { sha.update(sl) }
+                    if chosen_method == ZIP_METHOD_STORE {
+                        try { std.sys.Fs.write_all(fd, sl)? } catch {
+                            e => { cleanup_tmp = true; return .Err("Stream store write failed: $e") }
+                        }
+                        written_comp += got
+                        cursor += got
+                    } else {
+                        comp_buf.clear()
+                        zenc.push(sl, mut comp_buf)
+                        if !comp_buf.is_empty() {
+                            try { std.sys.Fs.write_all(fd, comp_buf.view_of())? } catch {
+                                e => { cleanup_tmp = true; return .Err("Stream zstd write failed: $e") }
+                            }
+                            written_comp += comp_buf.len()
+                            cursor += comp_buf.len()
+                        }
+                    }
+                    off += got
+                }
+                if was_cancelled { break }
+                if chosen_method == ZIP_METHOD_ZSTD {
+                    comp_buf.clear()
+                    try { zenc.finish(mut comp_buf)? } catch {
+                        e => { cleanup_tmp = true; return .Err("Stream zstd finish failed: $e") }
+                    }
+                    if !comp_buf.is_empty() {
+                        try { std.sys.Fs.write_all(fd, comp_buf.view_of())? } catch {
+                            e => { cleanup_tmp = true; return .Err("Stream zstd tail write failed: $e") }
+                        }
+                        written_comp += comp_buf.len()
+                        cursor += comp_buf.len()
+                    }
+                    comp_cnt += 1
+                } else {
+                    stored_cnt += 1
+                }
+                comp_sz = written_comp
+                if opts.compute_sha256 { sha_hex = hex_of_32(sha.finish()) }
+
+                // Backpatch exact CRC-32 and ZIP64 sizes in the Local File Header
+                let crc_b = std.bytes.Bytes.with_capacity(4)
+                crc_b.push_u32_le(crc)
+                let _ = try { std.sys.Fs.write_at(fd, local_off + 14, crc_b.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Backpatch CRC failed: $e") }
+                }
+                let z64_patch = std.bytes.Bytes.with_capacity(16)
+                z64_patch.push_u64_le(uncomp_sz)
+                z64_patch.push_u64_le(comp_sz)
+                let _ = try { std.sys.Fs.write_at(fd, extra_file_off + 4, z64_patch.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Backpatch ZIP64 sizes failed: $e") }
+                }
+            } else {
+                read_buf.clear()
+                try { std.sys.Fs.read_into(item.full_path, mut read_buf)? } catch {
+                    e => { cleanup_tmp = true; return .Err("Failed reading ${item.full_path}: $e") }
+                }
+                let plain = read_buf.view_of()
+                uncomp_sz = plain.len()
+                crc = std.hash.crc32(plain)
+                if opts.compute_sha256 { sha_hex = sha256_bytes_hex(plain) }
+
+                let want_store = opts.method == ZIP_METHOD_STORE
+                    || uncomp_sz == 0
+                    || (opts.smart_store && should_store_uncompressed(clean_name, plain))
+
+                if want_store {
+                    chosen_method = ZIP_METHOD_STORE
+                    comp_sz = uncomp_sz
+                    payload_is_read_buf = true
+                    stored_cnt += 1
+                } else if opts.method == ZIP_METHOD_ZSTD {
+                    comp_buf.clear()
+                    let _ = std.compress.zstd.compress_with_scratch_into(plain, mut zstd_scratch, mut comp_buf)
+                    if opts.smart_store && comp_buf.len() >= uncomp_sz {
+                        chosen_method = ZIP_METHOD_STORE
+                        comp_sz = uncomp_sz
+                        payload_is_read_buf = true
+                        stored_cnt += 1
+                    } else {
+                        chosen_method = ZIP_METHOD_ZSTD
+                        comp_sz = comp_buf.len()
+                        payload_is_read_buf = false
+                        comp_cnt += 1
+                    }
+                } else {
+                    comp_buf.clear()
+                    let _ = std.compress.deflate.deflate_level_with_scratch_into(plain, opts.deflate_level, mut def_scratch, mut comp_buf)
+                    if opts.smart_store && comp_buf.len() >= uncomp_sz {
+                        chosen_method = ZIP_METHOD_STORE
+                        comp_sz = uncomp_sz
+                        payload_is_read_buf = true
+                        stored_cnt += 1
+                    } else {
+                        chosen_method = ZIP_METHOD_DEFLATE
+                        comp_sz = comp_buf.len()
+                        payload_is_read_buf = false
+                        comp_cnt += 1
+                    }
+                }
+            }
+
+            let need_z64_sz = streamed_large || opts.force_zip64 || uncomp_sz >= ZIP64_LIMIT_U32 || comp_sz >= ZIP64_LIMIT_U32
+            let need_z64_off = opts.force_zip64 || local_off >= ZIP64_LIMIT_U32
+            if need_z64_sz || need_z64_off { used_z64 = true }
+
+            if !streamed_large {
+                let (dos_time, dos_date) = unix_to_dos_datetime(item.mtime_unix)
+                let extra = build_extra_fields(need_z64_sz, false, uncomp_sz, comp_sz, local_off, item.mtime_unix, true)
+                let ver_needed: u16 = if need_z64_sz || need_z64_off { 45 } else if chosen_method == ZIP_METHOD_ZSTD { 63 } else { 20 }
+
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x04034b50)
+                hdr_buf.push_u16_le(ver_needed)
+                hdr_buf.push_u16_le(0x0800)
+                hdr_buf.push_u16_le(chosen_method)
+                hdr_buf.push_u16_le(dos_time)
+                hdr_buf.push_u16_le(dos_date)
+                hdr_buf.push_u32_le(crc)
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { comp_sz.to_u32() })
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { uncomp_sz.to_u32() })
+                hdr_buf.push_u16_le(name_bytes.len().to_u16())
+                hdr_buf.push_u16_le(extra.len().to_u16())
+                hdr_buf.push_bytes(name_bytes.view_of())
+                hdr_buf.push_bytes(extra.view_of())
+
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write LFH failed: $e") }
+                }
+                cursor += hdr_buf.len()
+
+                if !item.is_dir && comp_sz > 0 {
+                    let pay = if payload_is_read_buf { read_buf.view_of() } else { comp_buf.view_of() }
+                    try { std.sys.Fs.write_all(fd, pay)? } catch {
+                        e => { cleanup_tmp = true; return .Err("Write payload failed: $e") }
+                    }
+                    cursor += comp_sz
+                }
+            }
+
+            bytes_done += uncomp_sz
+            total_comp += comp_sz
+            let ext_a: u32 = if item.is_dir { 0x0000_0010 } else { 0x0000_0020 }
+            records.push(ZipEntryInfo {
+                path: clean_name,
+                method: chosen_method,
+                crc32: crc,
+                comp_size: comp_sz,
+                uncomp_size: uncomp_sz,
+                local_offset: local_off,
+                mtime_unix: item.mtime_unix,
+                ext_attrs: ext_a,
+                is_dir: item.is_dir,
+                is_symlink: false,
+                is_zip64: need_z64_sz || need_z64_off,
+                sha256_hex: sha_hex,
+            })
+        }
+
+        if was_cancelled {
+            .Ok(true)
+        } else {
+            let cd_offset = cursor
+            let cd_size: u64 = 0
+            for rec in records {
+                let name_bytes = std.bytes.of_str(rec.path)
+                let need_z64_sz = opts.force_zip64 || rec.uncomp_size >= ZIP64_LIMIT_U32 || rec.comp_size >= ZIP64_LIMIT_U32
+                let need_z64_off = opts.force_zip64 || rec.local_offset >= ZIP64_LIMIT_U32
+                let extra = build_extra_fields(need_z64_sz, need_z64_off, rec.uncomp_size, rec.comp_size, rec.local_offset, rec.mtime_unix, false)
+                let (dos_time, dos_date) = unix_to_dos_datetime(rec.mtime_unix)
+                let ver_needed: u16 = if need_z64_sz || need_z64_off { 45 } else if rec.method == ZIP_METHOD_ZSTD { 63 } else { 20 }
+
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x02014b50)
+                hdr_buf.push_u16_le(0x003F)
+                hdr_buf.push_u16_le(ver_needed)
+                hdr_buf.push_u16_le(0x0800)
+                hdr_buf.push_u16_le(rec.method)
+                hdr_buf.push_u16_le(dos_time)
+                hdr_buf.push_u16_le(dos_date)
+                hdr_buf.push_u32_le(rec.crc32)
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { rec.comp_size.to_u32() })
+                hdr_buf.push_u32_le(if need_z64_sz { 0xFFFF_FFFF } else { rec.uncomp_size.to_u32() })
+                hdr_buf.push_u16_le(name_bytes.len().to_u16())
+                hdr_buf.push_u16_le(extra.len().to_u16())
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u16_le(0)
+                hdr_buf.push_u32_le(rec.ext_attrs)
+                hdr_buf.push_u32_le(if need_z64_off { 0xFFFF_FFFF } else { rec.local_offset.to_u32() })
+                hdr_buf.push_bytes(name_bytes.view_of())
+                hdr_buf.push_bytes(extra.view_of())
+
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write CDH failed: $e") }
+                }
+                cd_size += hdr_buf.len()
+                cursor += hdr_buf.len()
+            }
+
+            let n_rec = records.len()
+            let need_z64_eocd = opts.force_zip64 || n_rec >= ZIP64_LIMIT_U16 || cd_size >= ZIP64_LIMIT_U32 || cd_offset >= ZIP64_LIMIT_U32
+            if need_z64_eocd {
+                used_z64 = true
+                let z64_eocd_off = cursor
+                hdr_buf.clear()
+                hdr_buf.push_u32_le(0x06064b50)
+                hdr_buf.push_u64_le(44)
+                hdr_buf.push_u16_le(0x003F)
+                hdr_buf.push_u16_le(45)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u64_le(n_rec)
+                hdr_buf.push_u64_le(n_rec)
+                hdr_buf.push_u64_le(cd_size)
+                hdr_buf.push_u64_le(cd_offset)
+                hdr_buf.push_u32_le(0x07064b50)
+                hdr_buf.push_u32_le(0)
+                hdr_buf.push_u64_le(z64_eocd_off)
+                hdr_buf.push_u32_le(1)
+                try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                    e => { cleanup_tmp = true; return .Err("Write ZIP64 EOCD failed: $e") }
+                }
+                cursor += hdr_buf.len()
+            }
+
+            hdr_buf.clear()
+            hdr_buf.push_u32_le(0x06054b50)
+            hdr_buf.push_u16_le(0)
+            hdr_buf.push_u16_le(0)
+            hdr_buf.push_u16_le(if n_rec >= ZIP64_LIMIT_U16 { 0xFFFF } else { n_rec.to_u16() })
+            hdr_buf.push_u16_le(if n_rec >= ZIP64_LIMIT_U16 { 0xFFFF } else { n_rec.to_u16() })
+            hdr_buf.push_u32_le(if cd_size >= ZIP64_LIMIT_U32 { 0xFFFF_FFFF } else { cd_size.to_u32() })
+            hdr_buf.push_u32_le(if cd_offset >= ZIP64_LIMIT_U32 { 0xFFFF_FFFF } else { cd_offset.to_u32() })
+            hdr_buf.push_u16_le(0)
+            try { std.sys.Fs.write_all(fd, hdr_buf.view_of())? } catch {
+                e => { cleanup_tmp = true; return .Err("Write EOCD failed: $e") }
+            }
+            cursor += hdr_buf.len()
+            .Ok(false)
+        }
+    }
+
+    let cancelled = write_res?
+    if cancelled {
+        cleanup_tmp = true
+        let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+        return .Ok(ArchiveSummary {
+            archive_path: dest_zip.clone(),
+            entries_written: records.len(),
+            dirs_written,
+            stored_uncompressed: stored_cnt,
+            compressed_entries: comp_cnt,
+            total_uncompressed: bytes_done,
+            total_compressed: total_comp,
+            archive_bytes: cursor,
+            used_zip64: used_z64,
+            elapsed_ms: elapsed,
+            cancelled: true,
+            members: records,
+        })
+    }
+
+    // Atomic publish over dest_zip (fd is already closed by inner scope defer!)
+    let _ = try std.sys.Fs.remove(dest_zip)
+    try { std.sys.Fs.rename(tmp_path, dest_zip)? } catch {
+        e => { cleanup_tmp = true; return .Err("Atomic rename $tmp_path -> $dest_zip failed: $e") }
+    }
+
+    on_progress(ProgressEvent {
+        phase: "done",
+        entries_done: total_entries,
+        entries_total: total_entries,
+        bytes_done,
+        bytes_total: total_bytes,
+        current_path: dest_zip.clone(),
+    })
+
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(ArchiveSummary {
+        archive_path: dest_zip.clone(),
+        entries_written: records.len(),
+        dirs_written,
+        stored_uncompressed: stored_cnt,
+        compressed_entries: comp_cnt,
+        total_uncompressed: bytes_done,
+        total_compressed: total_comp,
+        archive_bytes: cursor,
+        used_zip64: used_z64,
+        elapsed_ms: elapsed,
+        cancelled: false,
+        members: records,
+    })
+}
+
+// ============================================================================
+// Streaming ZIP64 List / Inspect (Reads Tail EOCD + Central Directory Only!)
+// ============================================================================
+
+priv fn parse_extra_fields(
+    extra: [u8],
+    raw_uncomp: u32,
+    raw_comp: u32,
+    raw_off: u32
+) -> (u64, u64, u64, i64, bool) {
+    let uncomp = raw_uncomp.to_u64()
+    let comp = raw_comp.to_u64()
+    let off = raw_off.to_u64()
+    let mtime: i64 = 0
+    let z64 = false
+    let pos: u64 = 0
+    while pos + 4 <= extra.len() {
+        let tag = rd16(extra, pos)
+        let sz = rd16(extra, pos + 2).to_u64()
+        pos += 4
+        if pos + sz > extra.len() { break }
+        if tag == 0x0001 {
+            z64 = true
+            let p = pos
+            if raw_uncomp == 0xFFFF_FFFF && p + 8 <= pos + sz {
+                uncomp = rd64(extra, p)
+                p += 8
+            }
+            if raw_comp == 0xFFFF_FFFF && p + 8 <= pos + sz {
+                comp = rd64(extra, p)
+                p += 8
+            }
+            if raw_off == 0xFFFF_FFFF && p + 8 <= pos + sz {
+                off = rd64(extra, p)
+            }
+        } else if tag == 0x5455 && sz >= 5 {
+            let flags = extra[pos]
+            if (flags & 1) != 0 {
+                mtime = rd32(extra, pos + 1).to_i64()
+            }
+        }
+        pos += sz
+    }
+    (uncomp, comp, off, mtime, z64)
+}
+
+/// Lists all entries in a ZIP or ZIP64 archive by seeking directly to the tail EOCD and
+/// reading only the Central Directory (O(CD size), does NOT read compressed payloads!).
+pub fn list_zip64(archive_path: str, max_entries: u64 = 100000) -> Result<Vec<ZipEntryInfo>, str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(archive_path, .Read)? } catch {
+        e => return .Err("Cannot open archive $archive_path: $e")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        e => return .Err("Cannot stat archive size: $e")
+    }
+    if fsize < 22 { return .Err("File too small to be a valid ZIP archive ($fsize bytes)") }
+
+    // Read tail window (up to 65557 + 76 bytes for comment + ZIP64 locator/EOCD)
+    let tail_len = if fsize > 65633 { 65633 } else { fsize }
+    let tail_start = fsize - tail_len
+    let tail = std.bytes.Bytes.with_capacity(tail_len)
+    let got = try { std.sys.Fs.read_at(fd, tail_start, tail_len, mut tail)? } catch {
+        e => return .Err("Failed reading ZIP tail: $e")
+    }
+    let tb = tail.view_of()[0..got]
+    if tb.len() < 22 { return .Err("Truncated ZIP tail") }
+
+    // Find EOCD signature 0x06054b50 scanning backward
+    let eocd_rel: i64 = -1
+    let start_scan = tb.len() - 22
+    loop (p: u64 = start_scan) {
+        if rd32(tb, p) == 0x06054b50 {
+            let comment_len = rd16(tb, p + 20).to_u64()
+            if p + 22 + comment_len == tb.len() {
+                eocd_rel = p.to_i64()
+                break
+            }
+        }
+        if p == 0 { break }
+        continue(p - 1)
+    }
+    if eocd_rel < 0 { return .Err("ZIP End-Of-Central-Directory signature not found") }
+
+    let eo = eocd_rel.to_u64()
+    let total_entries = rd16(tb, eo + 10).to_u64()
+    let cd_size = rd32(tb, eo + 12).to_u64()
+    let cd_offset = rd32(tb, eo + 16).to_u64()
+
+    // Check for ZIP64 EOCD Locator immediately preceding standard EOCD (20 bytes before)
+    let eocd_abs = tail_start + eo
+    if eocd_abs >= 20 {
+        let loc_buf = std.bytes.Bytes.with_capacity(20)
+        let lgot = try { std.sys.Fs.read_at(fd, eocd_abs - 20, 20, mut loc_buf)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if lgot == 20 && rd32(loc_buf.view_of(), 0) == 0x07064b50 {
+            let z64_off = rd64(loc_buf.view_of(), 8)
+            if z64_off + 56 > fsize { return .Err("Corrupt ZIP64 EOCD offset out of bounds") }
+            let z64_buf = std.bytes.Bytes.with_capacity(56)
+            let zgot = try { std.sys.Fs.read_at(fd, z64_off, 56, mut z64_buf)? } catch {
+                e => return .Err("Failed reading ZIP64 EOCD: $e")
+            }
+            if zgot < 56 || rd32(z64_buf.view_of(), 0) != 0x06064b50 {
+                return .Err("Invalid ZIP64 EOCD signature")
+            }
+            total_entries = rd64(z64_buf.view_of(), 32)
+            cd_size = rd64(z64_buf.view_of(), 40)
+            cd_offset = rd64(z64_buf.view_of(), 48)
+        }
+    }
+
+    if total_entries > max_entries {
+        return .Err("Archive entry count $total_entries exceeds max_entries $max_entries")
+    }
+    if cd_size > 268_435_456 {
+        return .Err("ZIP central directory size $cd_size exceeds 256 MiB safety bound")
+    }
+    if cd_offset > fsize || cd_size > fsize - cd_offset {
+        return .Err("ZIP central directory out of bounds (offset=$cd_offset size=$cd_size file=$fsize)")
+    }
+
+    let cd_buf = std.bytes.Bytes.with_capacity(cd_size)
+    let cd_got = try { std.sys.Fs.read_at(fd, cd_offset, cd_size, mut cd_buf)? } catch {
+        e => return .Err("Failed reading central directory: $e")
+    }
+    if cd_got != cd_size { return .Err("Truncated ZIP central directory") }
+
+    let cd = cd_buf.view_of()
+    let out: Vec<ZipEntryInfo> = Vec.with_capacity(if total_entries < 4096 { total_entries } else { 4096 })
+    let cur: u64 = 0
+    while cur < cd.len() {
+        if cur + 46 > cd.len() { return .Err("Truncated central directory header") }
+        if rd32(cd, cur) != 0x02014b50 { return .Err("Invalid central directory entry signature at $cur") }
+        let gp_flags = rd16(cd, cur + 8)
+        if (gp_flags & 1) != 0 { return .Err("Encrypted ZIP entries are not supported") }
+        let method = rd16(cd, cur + 10)
+        let crc = rd32(cd, cur + 16)
+        let raw_comp = rd32(cd, cur + 20)
+        let raw_uncomp = rd32(cd, cur + 24)
+        let nlen = rd16(cd, cur + 28).to_u64()
+        let elen = rd16(cd, cur + 30).to_u64()
+        let clen = rd16(cd, cur + 32).to_u64()
+        let ext_attrs = rd32(cd, cur + 38)
+        let raw_off = rd32(cd, cur + 42)
+
+        if cur + 46 + nlen + elen + clen > cd.len() {
+            return .Err("Central directory entry overruns central directory bounds")
+        }
+        let name = try { std.text.from_utf8_slice(cd[cur + 46..cur + 46 + nlen])? } catch {
+            std.Malformed { .. } => return .Err("Non-UTF-8 filename in ZIP entry")
+        }
+        let extra = cd[cur + 46 + nlen..cur + 46 + nlen + elen]
+        let (uncomp, comp, loff, mtime, z64) = parse_extra_fields(extra, raw_uncomp, raw_comp, raw_off)
+        let unix_mode = (ext_attrs >> 16) & 0xF000
+        let is_win_reparse = (ext_attrs & 0x0400) != 0
+        let is_unix_special = unix_mode != 0 && unix_mode != 0x8000 && unix_mode != 0x4000
+        let is_sym = unix_mode == 0xA000 || is_win_reparse || is_unix_special
+        let is_dir = name.ends_with("/") || name.ends_with("\\") || ((ext_attrs & 0x10) != 0 && uncomp == 0)
+
+        out.push(ZipEntryInfo {
+            path: name,
+            method,
+            crc32: crc,
+            comp_size: comp,
+            uncomp_size: uncomp,
+            local_offset: loff,
+            mtime_unix: mtime,
+            ext_attrs,
+            is_dir,
+            is_symlink: is_sym,
+            is_zip64: z64,
+            sha256_hex: "",
+        })
+        cur += 46 + nlen + elen + clen
+    }
+
+    if out.len() != total_entries {
+        return .Err("Central directory entry count mismatch: expected $total_entries, got ${out.len()}")
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Streaming ZIP64 Extract & Verify (Full Security + CRC-32 + Timestamps!)
+// ============================================================================
+
+priv fn decode_member_payload(
+    fd: std.os.Fd,
+    fsize: u64,
+    e: ZipEntryInfo,
+    mut def_scratch: std.compress.deflate.InflateScratch,
+    mut zstd_scratch: std.compress.zstd.DecompressScratch,
+    mut raw_buf: std.bytes.Bytes,
+    mut out_buf: Vec<u8>
+) -> Result<(), str> needs { std.sys.Fs } {
+    if e.local_offset + 30 > fsize { return .Err("Local file header out of bounds for ${e.path}") }
+    let lfh = std.bytes.Bytes.with_capacity(30)
+    let lgot = try { std.sys.Fs.read_at(fd, e.local_offset, 30, mut lfh)? } catch {
+        err => return .Err("Failed reading local header for ${e.path}: $err")
+    }
+    if lgot < 30 || rd32(lfh.view_of(), 0) != 0x04034b50 {
+        return .Err("Corrupt local file header signature for ${e.path}")
+    }
+    let lfh_flags = rd16(lfh.view_of(), 6)
+    if (lfh_flags & 1) != 0 {
+        return .Err("Encrypted local file header is not supported for ${e.path}")
+    }
+    let lfh_method = rd16(lfh.view_of(), 8)
+    let lfh_crc = rd32(lfh.view_of(), 14)
+    let lfh_comp = rd32(lfh.view_of(), 18).to_u64()
+    let lfh_uncomp = rd32(lfh.view_of(), 22).to_u64()
+    if lfh_method != e.method {
+        return .Err("Local/Central header method mismatch for ${e.path}")
+    }
+    if lfh_crc != 0 && lfh_crc != e.crc32 {
+        return .Err("Local/Central header CRC mismatch for ${e.path}")
+    }
+    if (lfh_flags & 8) == 0 {
+        if lfh_comp != 0 && lfh_comp != 0xFFFF_FFFF && lfh_comp != e.comp_size {
+            return .Err("Local/Central header compressed size mismatch for ${e.path}")
+        }
+        if lfh_uncomp != 0 && lfh_uncomp != 0xFFFF_FFFF && lfh_uncomp != e.uncomp_size {
+            return .Err("Local/Central header uncompressed size mismatch for ${e.path}")
+        }
+    }
+    let lfh_nlen = rd16(lfh.view_of(), 26).to_u64()
+    let lfh_elen = rd16(lfh.view_of(), 28).to_u64()
+    let data_off = e.local_offset + 30 + lfh_nlen + lfh_elen
+    if data_off > fsize || e.comp_size > fsize - data_off {
+        return .Err("Compressed payload out of bounds for ${e.path}")
+    }
+
+    raw_buf.clear()
+    if e.comp_size > 0 {
+        let got = try { std.sys.Fs.read_at(fd, data_off, e.comp_size, mut raw_buf)? } catch {
+            err => return .Err("Failed reading payload for ${e.path}: $err")
+        }
+        if got != e.comp_size { return .Err("Truncated payload for ${e.path}") }
+    }
+
+    out_buf.clear()
+    let comp_slice = raw_buf.view_of()
+    if e.method == ZIP_METHOD_STORE {
+        if comp_slice.len() != e.uncomp_size {
+            return .Err("Stored size mismatch for ${e.path}")
+        }
+        out_buf.reserve(comp_slice.len())
+        for i in 0..comp_slice.len() { out_buf.push(comp_slice[i]) }
+    } else if e.method == ZIP_METHOD_DEFLATE {
+        let mut_opts = std.compress.deflate.Options {
+            max_out: e.uncomp_size,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        }
+        let n = try {
+            std.compress.deflate.inflate_with_scratch_into(comp_slice, mut_opts, mut def_scratch, mut out_buf)?
+        } catch {
+            err => return .Err("Deflate corruption in ${e.path}: $err")
+        }
+        if n != e.uncomp_size {
+            return .Err("Inflated size mismatch in ${e.path}: expected ${e.uncomp_size}, got $n")
+        }
+    } else if e.method == ZIP_METHOD_ZSTD {
+        let n = try {
+            std.compress.zstd.decompress_with_scratch_into(comp_slice, e.uncomp_size, mut zstd_scratch, mut out_buf)?
+        } catch {
+            err => return .Err("Zstd corruption in ${e.path}: $err")
+        }
+        if n != e.uncomp_size {
+            return .Err("Zstd decoded size mismatch in ${e.path}: expected ${e.uncomp_size}, got $n")
+        }
+    } else {
+        return .Err("Unsupported ZIP compression method ${e.method} in ${e.path}")
+    }
+
+    let actual_crc = std.hash.crc32(out_buf.view_of())
+    if actual_crc != e.crc32 {
+        return .Err("CRC-32 mismatch in ${e.path}: expected ${e.crc32}, got $actual_crc")
+    }
+    .Ok(())
+}
+
+pub fn extract_zip64(
+    archive_path: str,
+    dest_dir: str,
+    limits: ExtractLimits,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<ExtractSummary, str> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let entries = list_zip64(archive_path, limits.max_entries)?
+
+    // Pre-flight validation pass BEFORE writing a single byte to dest_dir!
+    let total_uncomp: u64 = 0
+    let clean_paths: Vec<str> = Vec.with_capacity(entries.len())
+    let is_dirs: Vec<bool> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_symlink && limits.reject_symlinks {
+            return .Err("Blocked symlink/reparse entry in archive: ${e.path}")
+        }
+        let norm = normalize_member_path(e.path, e.is_dir)?
+        if !e.is_dir {
+            if limits.reject_executables && is_executable_ext(path_ext_lower(norm)) {
+                return .Err("Blocked executable entry in archive: $norm")
+            }
+            check_extract_bounds(limits, i, total_uncomp, e.comp_size, e.uncomp_size)?
+            total_uncomp += e.uncomp_size
+        }
+        clean_paths.push(norm)
+        is_dirs.push(e.is_dir)
+    }
+    validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+
+    let dest_root_real = ensure_safe_dest_root(dest_dir)?
+
+    let fd = try { std.sys.Fs.open(archive_path, .Read)? } catch {
+        err => return .Err("Cannot open archive $archive_path: $err")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        err => return .Err("Cannot stat archive: $err")
+    }
+
+    let def_scratch = std.compress.deflate.InflateScratch.new()
+    let zstd_scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_buf = std.bytes.Bytes.with_capacity(65536)
+    let out_buf: Vec<u8> = []
+
+    let files_done: u64 = 0
+    let dirs_done: u64 = 0
+    let bytes_done: u64 = 0
+
+    for i in 0..entries.len() {
+        if is_cancelled() {
+            let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+            return .Ok(ExtractSummary {
+                archive_path: archive_path.clone(),
+                dest_dir: dest_dir.clone(),
+                files_extracted: files_done,
+                dirs_created: dirs_done,
+                bytes_written: bytes_done,
+                crc_verified: files_done,
+                elapsed_ms: elapsed,
+                cancelled: true,
+            })
+        }
+
+        let e = entries[i]
+        let rel = clean_paths[i]
+        on_progress(ProgressEvent {
+            phase: "extract",
+            entries_done: i,
+            entries_total: entries.len(),
+            bytes_done,
+            bytes_total: total_uncomp,
+            current_path: rel.clone(),
+        })
+
+        let target = ensure_safe_extract_path(dest_root_real, dest_dir, rel, e.is_dir, limits.overwrite_existing)?
+        if e.is_dir {
+            dirs_done += 1
+            continue
+        }
+
+        if e.uncomp_size >= STREAM_FILE_THRESHOLD {
+            let was_c = decode_large_entry_streaming_cb(fd, fsize, e, target, true, true, "", is_cancelled)?
+            if was_c {
+                let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                return .Ok(ExtractSummary {
+                    archive_path: archive_path.clone(),
+                    dest_dir: dest_dir.clone(),
+                    files_extracted: files_done,
+                    dirs_created: dirs_done,
+                    bytes_written: bytes_done,
+                    crc_verified: files_done,
+                    elapsed_ms: elapsed,
+                    cancelled: true,
+                })
+            }
+        } else {
+            decode_member_payload(fd, fsize, e, mut def_scratch, mut zstd_scratch, mut raw_buf, mut out_buf)?
+
+            // Atomic write via write_atomic (sibling temp + rename)
+            try { std.sys.Fs.write_atomic(target, out_buf.view_of())? } catch {
+                err => return .Err("Failed writing extracted file $target: $err")
+            }
+
+            // Restore preserved Unix modification timestamp when present
+            if e.mtime_unix > 0 {
+                let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+                let _ = try std.sys.Fs.set_times(target, .Omit, .At { value: ts })
+            }
+        }
+
+        files_done += 1
+        bytes_done += e.uncomp_size
+    }
+
+    on_progress(ProgressEvent {
+        phase: "done",
+        entries_done: entries.len(),
+        entries_total: entries.len(),
+        bytes_done,
+        bytes_total: total_uncomp,
+        current_path: dest_dir.clone(),
+    })
+
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(ExtractSummary {
+        archive_path: archive_path.clone(),
+        dest_dir: dest_dir.clone(),
+        files_extracted: files_done,
+        dirs_created: dirs_done,
+        bytes_written: bytes_done,
+        crc_verified: files_done,
+        elapsed_ms: elapsed,
+        cancelled: false,
+    })
+}
+
+/// Verifies every entry in a ZIP64 archive (headers, paths, bounds, decompression, CRC-32)
+/// without writing any files to disk.
+pub fn verify_zip64(archive_path: str, limits: ExtractLimits) -> Result<ExtractSummary, str> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let entries = list_zip64(archive_path, limits.max_entries)?
+    let total_uncomp: u64 = 0
+    let clean_paths: Vec<str> = Vec.with_capacity(entries.len())
+    let is_dirs: Vec<bool> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_symlink && limits.reject_symlinks {
+            return .Err("Blocked symlink/reparse entry: ${e.path}")
+        }
+        let norm = normalize_member_path(e.path, e.is_dir)?
+        if !e.is_dir {
+            check_extract_bounds(limits, i, total_uncomp, e.comp_size, e.uncomp_size)?
+            total_uncomp += e.uncomp_size
+        }
+        clean_paths.push(norm)
+        is_dirs.push(e.is_dir)
+    }
+    validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+
+    let fd = try { std.sys.Fs.open(archive_path, .Read)? } catch {
+        err => return .Err("Cannot open archive: $err")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        err => return .Err("Cannot stat archive: $err")
+    }
+
+    let def_scratch = std.compress.deflate.InflateScratch.new()
+    let zstd_scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_buf = std.bytes.Bytes.with_capacity(65536)
+    let out_buf: Vec<u8> = []
+    let files_ok: u64 = 0
+    let dirs_ok: u64 = 0
+
+    for e in entries {
+        if e.is_dir { dirs_ok += 1; continue }
+        if e.uncomp_size >= STREAM_FILE_THRESHOLD {
+            let no_cancel = std.sync.Atomic.new<u64>(0)
+            let _ = decode_large_entry_streaming(fd, fsize, e, "", false, false, "", no_cancel)?
+        } else {
+            decode_member_payload(fd, fsize, e, mut def_scratch, mut zstd_scratch, mut raw_buf, mut out_buf)?
+        }
+        files_ok += 1
+    }
+
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(ExtractSummary {
+        archive_path: archive_path.clone(),
+        dest_dir: "",
+        files_extracted: files_ok,
+        dirs_created: dirs_ok,
+        bytes_written: total_uncomp,
+        crc_verified: files_ok,
+        elapsed_ms: elapsed,
+        cancelled: false,
+    })
+}
+
+// ============================================================================
+// Pragmatic Browsable Archive UX (Virtual Folder View + Single-Member Extract)
+// ============================================================================
+
+/// Browses any ZIP / ZIP64 archive as a virtual folder hierarchy (for WinBlood Files & Arcade).
+/// `subdir` is "" for archive root or e.g. "Data/Meshes" (forward-slash relative).
+pub fn browse_zip64_folder(archive_path: str, subdir: str) -> Result<ArchiveFolderView, str> needs { std.sys.Fs } {
+    let all = list_zip64(archive_path)?
+    let norm_sub = subdir.replace("\\", "/").trim().clone()
+    let prefix = if norm_sub.is_empty() || norm_sub == "/" {
+        ""
+    } else if norm_sub.ends_with("/") {
+        norm_sub.clone()
+    } else {
+        "$norm_sub/"
+    }
+
+    let folder_idx = Map.new<str, u64>()
+    let out: Vec<ArchiveFolderEntry> = []
+
+    for e in all {
+        let p = e.path.replace("\\", "/")
+        if !prefix.is_empty() && !p.starts_with(prefix) { continue }
+        let rem = if prefix.is_empty() { p.clone() } else { p[prefix.len()..p.len()].clone() }
+        if rem.is_empty() { continue }
+
+        let slash_pos: i64 = -1
+        for i in 0..rem.len() {
+            if rem.byte(i) == '/' { slash_pos = i.to_i64(); break }
+        }
+        if slash_pos >= 0 {
+            let sp = slash_pos.to_u64()
+            let child_name = rem[0..sp].clone()
+            if child_name.is_empty() { continue }
+            let child_full = "$prefix$child_name/"
+            let is_nested = sp + 1 < rem.len()
+            match folder_idx.lookup(child_name) {
+                .Some(idx) => {
+                    if is_nested && !e.is_dir {
+                        out[idx].uncomp_size += e.uncomp_size
+                        out[idx].comp_size += e.comp_size
+                        out[idx].child_count += 1
+                    }
+                }
+                .None => {
+                    let idx = out.len()
+                    folder_idx.insert(child_name.clone(), idx)
+                    out.push(ArchiveFolderEntry {
+                        name: child_name,
+                        full_path: child_full,
+                        is_dir: true,
+                        comp_size: if is_nested && !e.is_dir { e.comp_size } else { 0 },
+                        uncomp_size: if is_nested && !e.is_dir { e.uncomp_size } else { 0 },
+                        method: 0,
+                        mtime_unix: e.mtime_unix,
+                        child_count: if is_nested && !e.is_dir { 1 } else { 0 },
+                    })
+                }
+            }
+        } else if !e.is_dir {
+            out.push(ArchiveFolderEntry {
+                name: rem,
+                full_path: p,
+                is_dir: false,
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+                method: e.method,
+                mtime_unix: e.mtime_unix,
+                child_count: 0,
+            })
+        }
+    }
+
+    // Sort folders first, then files alphabetically (case-insensitive)
+    out.sort_by { a, b =>
+        if a.is_dir != b.is_dir {
+            if a.is_dir { .Less } else { .Greater }
+        } else {
+            let la = ascii_lower(a.name)
+            let lb = ascii_lower(b.name)
+            if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+        }
+    }
+
+    .Ok(ArchiveFolderView {
+        archive_path: archive_path.clone(),
+        current_dir: prefix,
+        total_entries: all.len(),
+        entries: out,
+    })
+}
+
+/// Extracts a single named member from a ZIP64 archive with full path/bounds/CRC-32 verification.
+pub fn extract_single_zip64(
+    archive_path: str,
+    member_path: str,
+    dest_file: str,
+    limits: ExtractLimits
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let want = normalize_member_path(member_path, false)?
+    let entries = list_zip64(archive_path, limits.max_entries)?
+    let found_idx: i64 = -1
+    for i in 0..entries.len() {
+        let norm = match normalize_member_path(entries[i].path, entries[i].is_dir) {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        if !entries[i].is_dir && norm == want {
+            found_idx = i.to_i64()
+            break
+        }
+    }
+    if found_idx < 0 { return .Err("Archive member not found: $want") }
+    let e = entries[found_idx.to_u64()]
+    if e.is_symlink && limits.reject_symlinks { return .Err("Blocked symlink member: ${e.path}") }
+    if limits.reject_executables && is_executable_ext(path_ext_lower(want)) {
+        return .Err("Blocked executable member: $want")
+    }
+    check_extract_bounds(limits, 0, 0, e.comp_size, e.uncomp_size)?
+
+    ensure_safe_dest_file(dest_file, limits.overwrite_existing)?
+
+    let fd = try { std.sys.Fs.open(archive_path, .Read)? } catch {
+        err => return .Err("Cannot open archive: $err")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        err => return .Err("Cannot stat archive: $err")
+    }
+
+    if e.uncomp_size >= STREAM_FILE_THRESHOLD {
+        let no_cancel = std.sync.Atomic.new<u64>(0)
+        let _ = decode_large_entry_streaming(fd, fsize, e, dest_file, true, true, "", no_cancel)?
+    } else {
+        let def_scratch = std.compress.deflate.InflateScratch.new()
+        let zstd_scratch = std.compress.zstd.DecompressScratch.new()
+        let raw_buf = std.bytes.Bytes.with_capacity(65536)
+        let out_buf: Vec<u8> = []
+        decode_member_payload(fd, fsize, e, mut def_scratch, mut zstd_scratch, mut raw_buf, mut out_buf)?
+
+        try { std.sys.Fs.write_atomic(dest_file, out_buf.view_of())? } catch {
+            err => return .Err("Failed writing $dest_file: $err")
+        }
+        if e.mtime_unix > 0 {
+            let ts = std.time.Timestamp { ns: e.mtime_unix * 1_000_000_000 }
+            let _ = try std.sys.Fs.set_times(dest_file, .Omit, .At { value: ts })
+        }
+    }
+    .Ok(e.uncomp_size)
+}

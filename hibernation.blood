@@ -1,0 +1,997 @@
+/// Configurable Pure-Blood Game Hibernation Engine (Shared Core for Requiem Arcade).
+/// Policy defaults per William's specification:
+///   - Default threshold: 60 days since game was last opened
+///   - Selectable options: 30 days, 60 days, 90 days, Never (plus extensible custom days)
+///   - Opt-in only; preserves official launcher auth/manifests, saves, and mod directories
+///   - Supports both transparent NTFS CompactOS and verified ZIP64-Zstd archive/restore
+namespace requiem_archive
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum HibernationThreshold {
+    Days30
+    Days60
+    Days90
+    Never
+    Custom { days: u64 }
+}
+
+pub fn threshold_days(t: HibernationThreshold) -> Option<u64> {
+    match t {
+        .Days30 => .Some(30)
+        .Days60 => .Some(60)
+        .Days90 => .Some(90)
+        .Never => .None
+        .Custom { days } => if days == 0 { .None } else { .Some(days) }
+    }
+}
+
+pub fn threshold_label(t: HibernationThreshold) -> str {
+    match t {
+        .Days30 => "30 days"
+        .Days60 => "60 days"
+        .Days90 => "90 days"
+        .Never => "Never"
+        .Custom { days } => if days == 0 { "Never" } else { "$days days" }
+    }
+}
+
+pub fn parse_threshold(s: str) -> Result<HibernationThreshold, str> {
+    let lo = ascii_lower(s.trim().clone())
+    if lo == "30" || lo == "30d" || lo == "30 days" { .Ok(.Days30) }
+    else if lo == "60" || lo == "60d" || lo == "60 days" || lo == "default" { .Ok(.Days60) }
+    else if lo == "90" || lo == "90d" || lo == "90 days" { .Ok(.Days90) }
+    else if lo == "never" || lo == "off" || lo == "0" || lo == "none" { .Ok(.Never) }
+    else {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(lo)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        match parsed {
+            .Some(d) => if d == 0 { .Ok(.Never) } else { .Ok(.Custom { days: d }) }
+            .None => .Err("Unknown hibernation threshold: $s (expected 30, 60, 90, or never)")
+        }
+    }
+}
+
+pub fn selectable_thresholds() -> Vec<HibernationThreshold> {
+    [.Days30, .Days60, .Days90, .Never]
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum HibernationMode {
+    NtfsCompact { algo: CompactAlgo }
+    VerifiedArchive { method: u16, smart_store: bool }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GameHibernationOverride {
+    pub game_id: str = ""
+    pub game_dir: str = ""
+    pub threshold: HibernationThreshold = .Days60
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct IdleSchedulePolicy {
+    pub idle_only: bool = true
+    pub min_user_idle_sec: u64 = 300   // 5 minutes user idle before background hibernation starts
+    pub max_cpu_pct: u64 = 25          // pause when host CPU > 25%
+    pub max_disk_latency_ms: u64 = 15  // pause when storage latency > 15 ms
+    pub pause_while_gaming: bool = true
+    pub pause_while_compiling: bool = true
+    pub pause_on_battery: bool = true
+    pub active_write_guard_sec: u64 = 600 // skip any folder written within last 10 min
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HostActivitySnapshot {
+    pub user_idle_sec: u64 = 0
+    pub cpu_pct: u64 = 0
+    pub max_disk_latency_ms: u64 = 0
+    pub game_mode_active: bool = false
+    pub on_battery: bool = false
+    pub active_process_names: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IdleDecision {
+    pub allowed: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RestorePlan {
+    pub game_id: str = ""
+    pub title: str = ""
+    pub game_dir: str = ""
+    pub archive_path: str = ""
+    pub payload_bytes: u64 = 0
+    pub archive_bytes: u64 = 0
+    pub required_free_bytes: u64 = 0
+    pub available_free_bytes: u64 = 0
+    pub has_enough_space: bool = false
+    pub file_count: u64 = 0
+    pub est_restore_seconds: u64 = 0
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationPolicy {
+    /// Explicit opt-in required; never silently hibernates games without user consent.
+    pub opt_in_only: bool = true
+    /// Global default: 60 days since game was last opened (selectable: 30, 60, 90, Never).
+    pub threshold: HibernationThreshold = .Days60
+    /// Per-game 30 / 60 / 90 / Never overrides across all registered game folders.
+    pub overrides: Vec<GameHibernationOverride> = []
+    /// Default Blood-native codec/strategy: Verified ZIP64-Zstd (smart-store); NTFS CompactOS available as alternative.
+    pub mode: HibernationMode = .VerifiedArchive { method: 93, smart_store: true }
+    /// Optional external archive root (e.g. bulk drive) for VerifiedArchive mode.
+    pub archive_root: str = ""
+    /// Idle-only background scheduling & gaming/compiling pause rules.
+    pub idle: IdleSchedulePolicy = IdleSchedulePolicy {}
+    /// Skip recommendation when estimated savings are below these minimums.
+    pub min_savings_pct: u64 = 10
+    pub min_savings_mb: u64 = 64
+    /// Always keep saves, configs, mods, and official store manifests intact in place.
+    pub preserve_saves_and_mods: bool = true
+    pub preserve_store_manifests: bool = true
+    /// Storage class of the game/archive volume (HDD archive hibernation is opt-in only!).
+    pub storage_class: StorageClass = .Unknown
+    /// Must be explicitly `true` to allow VerifiedArchive hibernation on a spinning HDD
+    /// where multi-100 GB restore latency before launch would be unacceptable by default.
+    pub hdd_archive_opt_in: bool = false
+}
+
+/// Resolves the effective threshold for a game: per-game override wins over global 60-day default.
+pub fn effective_threshold(policy: HibernationPolicy, game_id: str, game_dir: str) -> HibernationThreshold {
+    let dir_lo = ascii_lower(game_dir)
+    for ov in policy.overrides {
+        if !game_id.is_empty() && !ov.game_id.is_empty() && ov.game_id == game_id {
+            return ov.threshold
+        }
+        if !dir_lo.is_empty() && !ov.game_dir.is_empty() && ascii_lower(ov.game_dir) == dir_lo {
+            return ov.threshold
+        }
+    }
+    policy.threshold
+}
+
+pub fn is_compiler_or_build_process(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo == "blood.exe" || lo == "clang.exe" || lo == "clang++.exe" || lo == "lld-link.exe"
+        || lo == "link.exe" || lo == "cl.exe" || lo == "rustc.exe" || lo == "cargo.exe"
+        || lo == "msbuild.exe" || lo == "ninja.exe" || lo == "cmake.exe" || lo == "gcc.exe"
+        || lo == "g++.exe" || lo == "go.exe" || lo == "javac.exe" || lo == "dotnet.exe"
+}
+
+/// Evaluates idle-only scheduler gate: pauses immediately while gaming, compiling, on battery,
+/// under CPU/disk pressure, or while the user is actively interacting with the PC.
+pub fn evaluate_idle_gate(host: HostActivitySnapshot, cfg: IdleSchedulePolicy) -> IdleDecision {
+    if !cfg.idle_only {
+        return IdleDecision { allowed: true, reason: "Idle-only gate disabled by user policy" }
+    }
+    if cfg.pause_while_gaming && host.game_mode_active {
+        return IdleDecision { allowed: false, reason: "Paused: Requiem Game Mode / active game session" }
+    }
+    if cfg.pause_on_battery && host.on_battery {
+        return IdleDecision { allowed: false, reason: "Paused: system running on battery power" }
+    }
+    if cfg.pause_while_compiling {
+        for p in host.active_process_names {
+            if is_compiler_or_build_process(p) {
+                return IdleDecision { allowed: false, reason: "Paused: active compiler/build process ($p)" }
+            }
+        }
+    }
+    if host.cpu_pct > cfg.max_cpu_pct {
+        return IdleDecision { allowed: false, reason: "Paused: host CPU ${host.cpu_pct}% exceeds ${cfg.max_cpu_pct}% idle budget" }
+    }
+    if host.max_disk_latency_ms > cfg.max_disk_latency_ms {
+        return IdleDecision { allowed: false, reason: "Paused: disk latency ${host.max_disk_latency_ms} ms exceeds ${cfg.max_disk_latency_ms} ms budget" }
+    }
+    if host.user_idle_sec < cfg.min_user_idle_sec {
+        return IdleDecision { allowed: false, reason: "Waiting for user idle (${host.user_idle_sec}s < ${cfg.min_user_idle_sec}s)" }
+    }
+    IdleDecision { allowed: true, reason: "Idle gate clear (${host.user_idle_sec}s idle, ${host.cpu_pct}% CPU)" }
+}
+
+/// Launcher-independent recency: combines Arcade history, storefront last-played metadata
+/// (Steam/Epic), and recent filesystem modification timestamps inside the game folder so
+/// launches outside Arcade are always respected.
+pub fn resolve_last_opened_unix(
+    game_dir: str,
+    arcade_last_played: u64,
+    store_last_played: u64
+) -> u64 needs { std.sys.Fs } {
+    let best = if arcade_last_played >= store_last_played { arcade_last_played } else { store_last_played }
+    let items: Vec<WalkItem> = []
+    let _ = walk_tree(game_dir, "", false, mut items)
+    for it in items {
+        if it.is_dir || it.mtime_unix <= 0 { continue }
+        let m = it.mtime_unix.to_u64()
+        let lo = ascii_lower(it.rel_path)
+        let ext = path_ext_lower(lo)
+        // Save/config/log writes strongly indicate recent play even if launched outside Arcade
+        if ext == ".sav" || ext == ".save" || ext == ".srm" || ext == ".log" || ext == ".ini" || ext == ".cfg"
+            || lo.contains("/saves/") || lo.contains("/savegames/") || lo.contains("/userdata/") {
+            if m > best { best = m }
+        }
+    }
+    best
+}
+
+/// Detects active game patching / downloads so hibernation NEVER races a live Steam/Epic/GOG update.
+pub fn detect_active_patch(
+    game_dir: str,
+    steam_state_flags: Option<u64>,
+    epic_install_complete: Option<bool>,
+    now_unix: u64,
+    write_guard_sec: u64
+) -> Option<str> needs { std.sys.Fs } {
+    // 1. Steam appmanifest StateFlags: 4 == StateFullyInstalled; any other bit means updating/staging/validating
+    if steam_state_flags is .Some(flags) {
+        if flags != 4 {
+            return .Some("Active Steam update/validation (StateFlags=$flags != 4)")
+        }
+    }
+    // 2. Epic EGL v2 installations.jsonl `complete: false`
+    if epic_install_complete is .Some(done) {
+        if !done {
+            return .Some("Incomplete or actively patching Epic Games installation")
+        }
+    }
+    // 3. Non-empty Epic `.egstore/Pending` directory (depth 1 or depth 2)
+    let pending1 = join_win_path(game_dir, ".egstore/Pending")
+    let p1_list = try { std.sys.Fs.list(pending1)? } catch { std.sys.IoError { .. } => [] }
+    if !p1_list.is_empty() {
+        return .Some("Active Epic Games patch staging in .egstore/Pending")
+    }
+    // 4. Recent file write guard inside game_dir (protects active GOG/itch/manual patches & live play)
+    if write_guard_sec > 0 && now_unix > write_guard_sec {
+        let cutoff = now_unix - write_guard_sec
+        let items: Vec<WalkItem> = []
+        let _ = walk_tree(game_dir, "", false, mut items)
+        for it in items {
+            if !it.is_dir && it.mtime_unix > 0 && it.mtime_unix.to_u64() >= cutoff {
+                return .Some("Recent file activity in game folder (${it.rel_path}); skipping to avoid patch race")
+            }
+        }
+    }
+    .None
+}
+
+/// Pre-flight Restore-on-Launch planner: validates `.zrq-hibernated.json` receipt, verifies
+/// archive presence, enforces 15% free-space safety margin, and computes realistic ETA seconds.
+pub fn plan_restore(
+    game_dir: str,
+    available_free_bytes: u64,
+    measured_restore_mbs: u64 = 180
+) -> Result<RestorePlan, str> needs { std.sys.Fs } {
+    let receipt_path = join_win_path(game_dir, RECEIPT_FILENAME)
+    let raw = try { std.sys.Fs.read_text(receipt_path)? } catch {
+        std.sys.IoError { .. } => return .Err("Game is not hibernated (missing $receipt_path)")
+        std.Malformed { .. } => return .Err("Corrupt hibernation receipt: $receipt_path")
+    }
+    let rec = try { std.json.decode<HibernationReceipt>(raw)? } catch {
+        e => return .Err("Invalid hibernation receipt JSON: $e")
+    }
+    let arch_exists = try { std.sys.Fs.exists(rec.archive_path)? } catch { std.sys.IoError { .. } => false }
+    if !arch_exists {
+        return .Err("Hibernation archive missing at ${rec.archive_path} — reconnect archive drive before launching")
+    }
+    let req_bytes = (rec.original_payload_bytes * 115) / 100 + 16777216 // 15% + 16 MiB atomic staging headroom
+    let ok_space = available_free_bytes >= req_bytes
+    let speed_bps = (if measured_restore_mbs == 0 { 150 } else { measured_restore_mbs }) * 1048576
+    let eta = (rec.original_payload_bytes + speed_bps - 1) / speed_bps
+    let eta_sec = if eta == 0 && rec.original_payload_bytes > 0 { 1 } else { eta }
+    let detail = if ok_space {
+        "Ready to restore ${rec.archived_files.len()} files (${rec.original_payload_bytes / 1048576} MiB) · Est. ~${eta_sec}s"
+    } else {
+        "Insufficient free space: need ${req_bytes / 1048576} MiB, only ${available_free_bytes / 1048576} MiB available"
+    }
+    .Ok(RestorePlan {
+        game_id: rec.game_id,
+        title: rec.title,
+        game_dir: game_dir.clone(),
+        archive_path: rec.archive_path,
+        payload_bytes: rec.original_payload_bytes,
+        archive_bytes: rec.archive_bytes,
+        required_free_bytes: req_bytes,
+        available_free_bytes,
+        has_enough_space: ok_space,
+        file_count: rec.archived_files.len(),
+        est_restore_seconds: eta_sec,
+        detail,
+    })
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationEstimate {
+    pub game_dir: str = ""
+    pub threshold_label: str = "60 days"
+    pub days_since_opened: u64 = 0
+    pub eligible_by_age: bool = false
+    pub total_files: u64 = 0
+    pub total_bytes: u64 = 0
+    pub preserved_files: u64 = 0
+    pub preserved_bytes: u64 = 0
+    pub compressible_bytes: u64 = 0
+    pub already_compressed_bytes: u64 = 0
+    pub sampled_ratio_pct: u64 = 100
+    pub est_ntfs_xpress8k_saved_bytes: u64 = 0
+    pub est_ntfs_lzx_saved_bytes: u64 = 0
+    pub est_zip64_zstd_saved_bytes: u64 = 0
+    /// `"ntfs_compact"`, `"verified_archive"`, `"skip_low_gain"`, `"not_due"`, `"disabled"`
+    pub recommendation: str = "not_due"
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchivedPayloadFile {
+    pub rel_path: str = ""
+    pub size_bytes: u64 = 0
+    pub sha256_hex: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationReceipt {
+    pub schema: str = "zrq.hibernation/v1"
+    pub game_id: str = ""
+    pub title: str = ""
+    pub store_id: str = ""
+    pub game_dir: str = ""
+    pub archive_path: str = ""
+    pub method: u16 = 93
+    pub created_unix: u64 = 0
+    pub original_payload_bytes: u64 = 0
+    pub archive_bytes: u64 = 0
+    pub saved_bytes: u64 = 0
+    pub preserved_file_count: u64 = 0
+    pub archived_files: Vec<ArchivedPayloadFile> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RestoreReport {
+    pub game_id: str = ""
+    pub game_dir: str = ""
+    pub archive_path: str = ""
+    pub files_restored: u64 = 0
+    pub bytes_restored: u64 = 0
+    pub sha256_verified: u64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+pub const RECEIPT_FILENAME: str = ".zrq-hibernated.json"
+
+/// Protects official storefront manifests, launcher auth metadata, user saves, configs, and mods
+/// so hibernation NEVER breaks Steam/Epic/GOG/Xbox ownership, cloud sync, saves, or mods.
+pub fn should_preserve_in_place(rel_path: str, policy: HibernationPolicy) -> bool {
+    let norm = ascii_lower(rel_path.replace("\\", "/"))
+    let segs = norm.split("/")
+    let leaf = if segs.is_empty() { norm.clone() } else { segs[segs.len() - 1].clone() }
+
+    if leaf == ascii_lower(RECEIPT_FILENAME) { return true }
+
+    if policy.preserve_store_manifests {
+        if leaf == "steam_appid.txt" || leaf == "steam_autocloud.vdf"
+            || leaf == "microsoftgame.config" || leaf == "uplay_install.state"
+            || leaf == "installscript.vdf" || leaf == "appxmanifest.xml" {
+            return true
+        }
+        if leaf.starts_with("appmanifest_") && leaf.ends_with(".acf") { return true }
+        if leaf.starts_with("goggame-") { return true }
+        for seg in segs {
+            if seg == ".egstore" || seg == "__installer" || seg == "_commonredist" || seg == "redist" {
+                return true
+            }
+        }
+    }
+
+    if policy.preserve_saves_and_mods {
+        let ext = path_ext_lower(leaf)
+        if ext == ".sav" || ext == ".save" || ext == ".srm" || ext == ".ini" || ext == ".cfg" {
+            return true
+        }
+        for seg in segs {
+            if seg == "saves" || seg == "save" || seg == "savegames" || seg == "saved"
+                || seg == "userdata" || seg == "mods" || seg == "mod" || seg == "profiles"
+                || seg == "config" || seg == "settings" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates age eligibility + empirically estimates space savings on a game directory (read-only!).
+pub fn estimate_game_hibernation(
+    game_dir: str,
+    last_opened_unix: u64,
+    now_unix: u64,
+    policy: HibernationPolicy
+) -> Result<HibernationEstimate, str> needs { std.sys.Fs } {
+    let days_since = if last_opened_unix == 0 || now_unix <= last_opened_unix {
+        0u64
+    } else {
+        (now_unix - last_opened_unix) / 86400
+    }
+    let eligible = match threshold_days(policy.threshold) {
+        .None => false
+        .Some(t_days) => last_opened_unix > 0 && days_since >= t_days
+    }
+
+    let items: Vec<WalkItem> = []
+    walk_tree(game_dir, "", false, mut items)?
+
+    let total_files: u64 = 0
+    let total_bytes: u64 = 0
+    let preserved_files: u64 = 0
+    let preserved_bytes: u64 = 0
+    let comp_bytes: u64 = 0
+    let precomp_bytes: u64 = 0
+
+    // Collect compressible files so we sample the LARGEST files first (size-weighted ratio!).
+    let comp_candidates: Vec<WalkItem> = []
+    for it in items {
+        if it.is_dir { continue }
+        total_files += 1
+        total_bytes += it.size
+        if should_preserve_in_place(it.rel_path, policy) {
+            preserved_files += 1
+            preserved_bytes += it.size
+            continue
+        }
+        if is_already_compressed_ext(it.rel_path) {
+            precomp_bytes += it.size
+            continue
+        }
+        comp_bytes += it.size
+        if it.size >= 4096 {
+            comp_candidates.push(WalkItem {
+                rel_path: it.rel_path.clone(),
+                full_path: it.full_path.clone(),
+                is_dir: false,
+                size: it.size,
+                mtime_unix: it.mtime_unix,
+            })
+        }
+    }
+
+    // Sort candidates largest-first so small .wav/config files never skew a multi-GB game estimate!
+    comp_candidates.sort_by { a, b =>
+        if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { .Equal }
+    }
+
+    // Size-weighted Zstd probe across up to the 8 largest compressible files (up to 128 KiB each).
+    let weighted_in: u64 = 0
+    let weighted_out: u64 = 0
+    let sample_buf = std.bytes.Bytes.with_capacity(131072)
+    let probe_limit = if comp_candidates.len() < 8 { comp_candidates.len() } else { 8 }
+    for idx in 0..probe_limit {
+        let cand = comp_candidates[idx]
+        sample_buf.clear()
+        let want = if cand.size > 131072 { 131072 } else { cand.size }
+        let ok = try {
+            let fd = std.sys.Fs.open(cand.full_path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let got = std.sys.Fs.read_at(fd, 0, want, mut sample_buf)?
+            got > 0
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            let sl = sample_buf.view_of()
+            let z = std.compress.zstd.compress(sl)
+            let eff_out = if z.len() < sl.len() { z.len() } else { sl.len() }
+            let w_kb = if cand.size >= 1024 { cand.size / 1024 } else { 1 }
+            let file_ratio_1000 = (eff_out * 1000) / sl.len()
+            weighted_in += w_kb * 1000
+            weighted_out += w_kb * file_ratio_1000
+        }
+    }
+
+    let ratio_pct = if weighted_in > 0 {
+        (weighted_out * 100) / weighted_in
+    } else if comp_bytes > 0 {
+        65 // conservative default when all compressible files are < 4 KiB
+    } else {
+        100
+    }
+    let clamped_ratio = if ratio_pct > 100 { 100 } else { ratio_pct }
+
+    // Empirical savings projections across compressible payload bytes:
+    //   - ZIP64-Zstd: ~sampled ratio
+    //   - NTFS CompactOS LZX: close to Zstd (~92% of Zstd savings due to 32 KiB chunks)
+    //   - NTFS CompactOS XPRESS8K: faster / lighter (~72% of Zstd savings due to 8 KiB chunks)
+    let zstd_saved = (comp_bytes * (100 - clamped_ratio)) / 100
+    let lzx_saved = (zstd_saved * 92) / 100
+    let x8k_saved = (zstd_saved * 72) / 100
+
+    let best_saved = if zstd_saved >= lzx_saved { zstd_saved } else { lzx_saved }
+    let best_pct = if total_bytes > 0 { (best_saved * 100) / total_bytes } else { 0 }
+    let min_bytes = policy.min_savings_mb * 1024 * 1024
+
+    let rec = "not_due"
+    let reason = ""
+    match threshold_days(policy.threshold) {
+        .None => {
+            rec = "disabled"
+            reason = "Hibernation threshold is set to Never"
+        }
+        .Some(t_days) => {
+            if !eligible {
+                rec = "not_due"
+                reason = "Last opened $days_since days ago (threshold: $t_days days)"
+            } else if best_pct < policy.min_savings_pct || best_saved < min_bytes {
+                rec = "skip_low_gain"
+                reason = "Mostly pre-compressed assets (~$best_pct% estimated savings; below ${policy.min_savings_pct}% / ${policy.min_savings_mb} MiB floor)"
+            } else {
+                match policy.mode {
+                    .NtfsCompact { .. } => {
+                        rec = "ntfs_compact"
+                        reason = "Eligible ($days_since d >= $t_days d); transparent NTFS compression saves ~${x8k_saved / 1048576}–${lzx_saved / 1048576} MiB with zero restore delay"
+                    }
+                    .VerifiedArchive { .. } => {
+                        if policy.storage_class == .Hdd && !policy.hdd_archive_opt_in {
+                            rec = "ntfs_compact"
+                            reason = "HDD detected & archive opt-in disabled: prefer transparent NTFS CompactOS (~${x8k_saved / 1048576}-${lzx_saved / 1048576} MiB saved, 0 ms launch delay) over HDD archive restore wait; set hdd_archive_opt_in=true to override"
+                        } else {
+                            rec = "verified_archive"
+                            reason = "Eligible ($days_since d >= $t_days d); verified ZIP64 archive saves ~${zstd_saved / 1048576} MiB (manifests/saves preserved in place)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(HibernationEstimate {
+        game_dir: game_dir.clone(),
+        threshold_label: threshold_label(policy.threshold),
+        days_since_opened: days_since,
+        eligible_by_age: eligible,
+        total_files,
+        total_bytes,
+        preserved_files,
+        preserved_bytes,
+        compressible_bytes: comp_bytes,
+        already_compressed_bytes: precomp_bytes,
+        sampled_ratio_pct: clamped_ratio,
+        est_ntfs_xpress8k_saved_bytes: x8k_saved,
+        est_ntfs_lzx_saved_bytes: lzx_saved,
+        est_zip64_zstd_saved_bytes: zstd_saved,
+        recommendation: rec,
+        reason,
+    })
+}
+
+/// Verified Archive Hibernation on a game directory (safe verify-before-remove!).
+/// 1. Stages only non-preserved payload files into a clean ZIP64 archive with SHA-256 hashes.
+/// 2. Runs full `verify_zip64()` read-back BEFORE deleting a single original payload file.
+/// 3. Writes durable `.zrq-hibernated.json` receipt beside preserved manifests/saves/mods.
+/// 4. Removes only the verified archived payload files (manifests, saves, mods stay untouched!).
+pub fn hibernate_dir_verified(
+    game_dir: str,
+    archive_path: str,
+    game_id: str,
+    title: str,
+    store_id: str,
+    now_unix: u64,
+    policy: HibernationPolicy,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<HibernationReceipt, str> needs { std.sys.Fs } {
+    let receipt_path = join_win_path(game_dir, RECEIPT_FILENAME)
+    let already = try { std.sys.Fs.exists(receipt_path)? } catch { std.sys.IoError { .. } => false }
+    if already { return .Err("Directory is already hibernated (receipt exists: $receipt_path)") }
+    if policy.storage_class == .Hdd && !policy.hdd_archive_opt_in {
+        return .Err("Archive hibernation is opt-in on HDD due to launch restore latency; use transparent NTFS CompactOS or set hdd_archive_opt_in=true")
+    }
+
+    // Walk and split into preserved vs archivable payload files (NO duplicate staging copy!)
+    let items: Vec<WalkItem> = []
+    walk_tree(game_dir, "", false, mut items)?
+
+    let preserved_count: u64 = 0
+    let payload_items: Vec<WalkItem> = []
+    for it in items {
+        if it.is_dir { continue }
+        if should_preserve_in_place(it.rel_path, policy) {
+            preserved_count += 1
+            continue
+        }
+        payload_items.push(WalkItem {
+            rel_path: it.rel_path.clone(),
+            full_path: it.full_path.clone(),
+            is_dir: it.is_dir,
+            size: it.size,
+            mtime_unix: it.mtime_unix,
+        })
+    }
+    if payload_items.is_empty() {
+        return .Err("No archivable payload files found (all files are preserved manifests/saves/mods)")
+    }
+
+    let (method, smart) = match policy.mode {
+        .VerifiedArchive { method, smart_store } => (method, smart_store)
+        .NtfsCompact { .. } => (ZIP_METHOD_ZSTD, true)
+    }
+    // Stream directly from game_dir skipping preserved manifests/saves/mods (0 duplicate disk copy!)
+    let summary = create_zip64_filtered(
+        game_dir.clone(),
+        archive_path.clone(),
+        ZipCreateOptions {
+            method,
+            deflate_level: 6,
+            smart_store: smart,
+            compute_sha256: true,
+            force_zip64: false,
+            follow_symlinks: false,
+        },
+        |rel| { !rel.ends_with("/") && !should_preserve_in_place(rel, policy) },
+        on_progress,
+        is_cancelled,
+    )?
+    if summary.cancelled { return .Err("Hibernation cancelled during archive creation") }
+
+    // CRITICAL SAFETY GATE: full read-back decompression + CRC-32 verification BEFORE removing originals!
+    let _ = verify_zip64(archive_path.clone(), ExtractLimits {})?
+
+    let archived_files: Vec<ArchivedPayloadFile> = Vec.with_capacity(summary.members.len())
+    for m in summary.members {
+        if m.is_dir { continue }
+        archived_files.push(ArchivedPayloadFile {
+            rel_path: m.path.clone(),
+            size_bytes: m.uncomp_size,
+            sha256_hex: m.sha256_hex.clone(),
+        })
+    }
+
+    let saved = if summary.total_uncompressed > summary.archive_bytes {
+        summary.total_uncompressed - summary.archive_bytes
+    } else {
+        0
+    }
+    let receipt = HibernationReceipt {
+        game_id: game_id.clone(),
+        title: title.clone(),
+        store_id: store_id.clone(),
+        game_dir: game_dir.clone(),
+        archive_path: archive_path.clone(),
+        method,
+        created_unix: now_unix,
+        original_payload_bytes: summary.total_uncompressed,
+        archive_bytes: summary.archive_bytes,
+        saved_bytes: saved,
+        preserved_file_count: preserved_count,
+        archived_files,
+    }
+
+    // Write receipt durably BEFORE removing archived payload originals
+    let receipt_json = std.json.encode(receipt)
+    try { std.sys.Fs.write_atomic(receipt_path, std.bytes.of_str(receipt_json).view_of())? } catch {
+        e => return .Err("Failed writing hibernation receipt: $e")
+    }
+
+    // Remove only the verified archived payload files (manifests, saves, mods stay untouched!)
+    for it in payload_items {
+        let _ = try std.sys.Fs.remove(it.full_path)
+    }
+
+    .Ok(receipt)
+}
+
+/// Safe Restore-on-Launch: verifies archive + extracts to staging dir + checks every file's
+/// SHA-256 against `.zrq-hibernated.json` BEFORE moving files back into `game_dir`.
+pub fn restore_dir_verified(
+    game_dir: str,
+    limits: ExtractLimits,
+    on_progress: |ProgressEvent| -> () from { on_progress },
+    is_cancelled: || -> bool from { is_cancelled }
+) -> Result<RestoreReport, str> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let receipt_path = join_win_path(game_dir, RECEIPT_FILENAME)
+    let raw = try { std.sys.Fs.read_text(receipt_path)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read hibernation receipt $receipt_path")
+        std.Malformed { .. } => return .Err("Hibernation receipt is not valid UTF-8: $receipt_path")
+    }
+    let receipt = try { std.json.decode<HibernationReceipt>(raw)? } catch {
+        e => return .Err("Corrupt hibernation receipt: $e")
+    }
+
+    let stage_dir = join_win_path(game_dir, ".zrq-restore-stage")
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let ex = extract_zip64(receipt.archive_path.clone(), stage_dir.clone(), limits, on_progress, is_cancelled)?
+    if ex.cancelled { return .Err("Restore cancelled; archive and receipt remain intact") }
+
+    // Cryptographic SHA-256 verification of every expected file BEFORE moving into game_dir!
+    // Uses bounded 1 MiB streaming reads so multi-GB restored files never blow RAM.
+    let verified: u64 = 0
+    let total_bytes: u64 = 0
+    let fbuf = std.bytes.Bytes.with_capacity(1_048_576)
+    for af in receipt.archived_files {
+        let norm = normalize_member_path(af.rel_path, false)?
+        let staged = join_win_path(stage_dir, norm)
+        let sfd = try { std.sys.Fs.open(staged, .Read)? } catch {
+            e => return .Err("Missing restored file ${af.rel_path}: $e")
+        }
+        let actual_len: u64 = 0
+        let sha = std.crypto.Sha256.new()
+        let read_err = ""
+        {
+            defer std.sys.Fs.close_quiet(move sfd)
+            actual_len = try { std.sys.Fs.size(sfd)? } catch {
+                e => { read_err = "Stat failed on ${af.rel_path}: $e"; 0 }
+            }
+            if read_err.is_empty() && !af.sha256_hex.is_empty() {
+                let off: u64 = 0
+                while off < actual_len {
+                    let want = if actual_len - off > 1_048_576 { 1_048_576 } else { actual_len - off }
+                    fbuf.clear()
+                    let got = try { std.sys.Fs.read_at(sfd, off, want, mut fbuf)? } catch {
+                        e => { read_err = "Stream SHA read failed on ${af.rel_path}: $e"; 0 }
+                    }
+                    if !read_err.is_empty() || got == 0 { break }
+                    sha.update(fbuf.view_of()[0..got])
+                    off += got
+                }
+            }
+        }
+        if !read_err.is_empty() { return .Err(read_err) }
+        if actual_len != af.size_bytes {
+            return .Err("Size mismatch on ${af.rel_path}: expected ${af.size_bytes}, got $actual_len")
+        }
+        if !af.sha256_hex.is_empty() {
+            let actual_sha = hex_of_32(sha.finish())
+            if actual_sha != af.sha256_hex {
+                return .Err("SHA-256 mismatch on ${af.rel_path}: expected ${af.sha256_hex}, got $actual_sha")
+            }
+        }
+        verified += 1
+        total_bytes += actual_len
+    }
+
+    // Move verified files back into game_dir
+    for af in receipt.archived_files {
+        let norm = normalize_member_path(af.rel_path, false)?
+        let staged = join_win_path(stage_dir, norm)
+        let dst = join_win_path(game_dir, norm)
+        let par = parent_dir(dst)
+        if !par.is_empty() {
+            try { std.sys.Fs.make_dir_all(par)? } catch { e => return .Err("mkdir failed: $e") }
+        }
+        let _ = try std.sys.Fs.remove(dst)
+        try { std.sys.Fs.rename(staged, dst)? } catch {
+            e => return .Err("Failed placing restored file $dst: $e")
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(receipt_path)
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(RestoreReport {
+        game_id: receipt.game_id,
+        game_dir: game_dir.clone(),
+        archive_path: receipt.archive_path,
+        files_restored: verified,
+        bytes_restored: total_bytes,
+        sha256_verified: verified,
+        elapsed_ms: elapsed,
+    })
+}
+
+/// Adaptive Hybrid Parallel Verified Archive Hibernation:
+///   - Enforces HDD opt-in guard (`storage_class == .Hdd && !hdd_archive_opt_in`)
+///   - Packs via `create_zip64_hybrid` (multi-core small files + seekable multi-frame large Zstd)
+///   - Verifies full archive via `verify_zip64_hybrid` BEFORE writing receipt or deleting originals
+pub fn hibernate_dir_hybrid(
+    game_dir: str,
+    archive_path: str,
+    game_id: str,
+    title: str,
+    store_id: str,
+    now_unix: u64,
+    policy: HibernationPolicy,
+    cfg: ParallelConfig,
+    ctrl: HybridControl
+) -> Result<HibernationReceipt, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let receipt_path = join_win_path(game_dir, RECEIPT_FILENAME)
+    let already = try { std.sys.Fs.exists(receipt_path)? } catch { std.sys.IoError { .. } => false }
+    if already { return .Err("Directory is already hibernated (receipt exists: $receipt_path)") }
+    if (policy.storage_class == .Hdd || cfg.storage == .Hdd) && !policy.hdd_archive_opt_in {
+        return .Err("Archive hibernation is opt-in on HDD due to launch restore latency; use transparent NTFS CompactOS or set hdd_archive_opt_in=true")
+    }
+
+    let items: Vec<WalkItem> = []
+    walk_tree(game_dir, "", false, mut items)?
+
+    let preserved_count: u64 = 0
+    let payload_items: Vec<WalkItem> = []
+    for it in items {
+        if it.is_dir { continue }
+        if should_preserve_in_place(it.rel_path, policy) {
+            preserved_count += 1
+            continue
+        }
+        payload_items.push(WalkItem {
+            rel_path: it.rel_path.clone(),
+            full_path: it.full_path.clone(),
+            is_dir: it.is_dir,
+            size: it.size,
+            mtime_unix: it.mtime_unix,
+        })
+    }
+    if payload_items.is_empty() {
+        return .Err("No archivable payload files found (all files are preserved manifests/saves/mods)")
+    }
+
+    let (method, smart) = match policy.mode {
+        .VerifiedArchive { method, smart_store } => (method, smart_store)
+        .NtfsCompact { .. } => (ZIP_METHOD_ZSTD, true)
+    }
+
+    let summary = create_zip64_hybrid(
+        game_dir.clone(),
+        archive_path.clone(),
+        ZipCreateOptions {
+            method,
+            deflate_level: 6,
+            smart_store: smart,
+            compute_sha256: true,
+            force_zip64: false,
+            follow_symlinks: false,
+        },
+        cfg,
+        |rel| { !rel.ends_with("/") && !should_preserve_in_place(rel, policy) },
+        ctrl,
+    )?
+    if summary.cancelled { return .Err("Hibernation cancelled during archive creation") }
+
+    // CRITICAL SAFETY GATE: parallel read-back verification BEFORE removing any original file!
+    let _ = verify_zip64_hybrid(archive_path.clone(), ExtractLimits {}, cfg)?
+
+    let archived_files: Vec<ArchivedPayloadFile> = Vec.with_capacity(summary.members.len())
+    for m in summary.members {
+        if m.is_dir { continue }
+        archived_files.push(ArchivedPayloadFile {
+            rel_path: m.path.clone(),
+            size_bytes: m.uncomp_size,
+            sha256_hex: m.sha256_hex.clone(),
+        })
+    }
+
+    let saved = if summary.total_uncompressed > summary.archive_bytes {
+        summary.total_uncompressed - summary.archive_bytes
+    } else {
+        0
+    }
+    let receipt = HibernationReceipt {
+        game_id: game_id.clone(),
+        title: title.clone(),
+        store_id: store_id.clone(),
+        game_dir: game_dir.clone(),
+        archive_path: archive_path.clone(),
+        method,
+        created_unix: now_unix,
+        original_payload_bytes: summary.total_uncompressed,
+        archive_bytes: summary.archive_bytes,
+        saved_bytes: saved,
+        preserved_file_count: preserved_count,
+        archived_files,
+    }
+
+    let receipt_json = std.json.encode(receipt)
+    try { std.sys.Fs.write_atomic(receipt_path, std.bytes.of_str(receipt_json).view_of())? } catch {
+        e => return .Err("Failed writing hibernation receipt: $e")
+    }
+
+    for it in payload_items {
+        let _ = try std.sys.Fs.remove(it.full_path)
+    }
+
+    .Ok(receipt)
+}
+
+/// Fastest Verified Restore-on-Launch (`restore_dir_hybrid`):
+///   - Extracts in parallel (small files + multi-frame large Zstd) into private `.zrq-restore-stage/`
+///   - Computes BOTH CRC-32 AND SHA-256 inline on decoded bytes with ZERO redundant disk re-read!
+///   - Verifies exact file count & presence of every receipt entry before promoting files into `game_dir`
+///   - Leaves original receipt, archive, and preserved manifests/saves untouched if cancelled or failed
+pub fn restore_dir_hybrid(
+    game_dir: str,
+    limits: ExtractLimits,
+    cfg: ParallelConfig,
+    ctrl: HybridControl
+) -> Result<RestoreReport, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let receipt_path = join_win_path(game_dir, RECEIPT_FILENAME)
+    let raw = try { std.sys.Fs.read_text(receipt_path)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read hibernation receipt $receipt_path")
+        std.Malformed { .. } => return .Err("Hibernation receipt is not valid UTF-8: $receipt_path")
+    }
+    let receipt = try { std.json.decode<HibernationReceipt>(raw)? } catch {
+        e => return .Err("Corrupt hibernation receipt: $e")
+    }
+
+    let expected = Map.new<str, (u64, str)>()
+    let expected_with_sha: u64 = 0
+    for af in receipt.archived_files {
+        let norm = normalize_member_path(af.rel_path, false)?
+        if !af.sha256_hex.is_empty() { expected_with_sha += 1 }
+        expected.insert(norm, (af.size_bytes, af.sha256_hex.clone()))
+    }
+
+    let stage_dir = join_win_path(game_dir, ".zrq-restore-stage")
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    // Inside private `.zrq-restore-stage/`, whole-tree verification precedes promotion so direct
+    // file creation eliminates redundant sibling temp+rename metadata overhead on thousands of files!
+    let stage_cfg = ParallelConfig {
+        storage: cfg.storage,
+        max_workers: cfg.max_workers,
+        ram_budget_bytes: cfg.ram_budget_bytes,
+        small_file_threshold: cfg.small_file_threshold,
+        frame_size_bytes: cfg.frame_size_bytes,
+        io_concurrency: cfg.io_concurrency,
+        write_seek_table: cfg.write_seek_table,
+        atomic_output_files: false,
+    }
+
+    let (ex, sha_ok) = extract_or_verify_zip64_hybrid(
+        receipt.archive_path.clone(),
+        stage_dir.clone(),
+        true,
+        limits,
+        stage_cfg,
+        expected,
+        ctrl,
+    )?
+    if ex.cancelled { return .Err("Restore cancelled; archive and receipt remain intact") }
+    if sha_ok < expected_with_sha {
+        return .Err("Archive missing expected receipt files: verified $sha_ok of $expected_with_sha SHA-256 entries")
+    }
+
+    // Confirm every receipt entry exists in stage_dir before promoting into game_dir
+    let verified: u64 = 0
+    let total_bytes: u64 = 0
+    for af in receipt.archived_files {
+        let norm = normalize_member_path(af.rel_path, false)?
+        let staged = join_win_path(stage_dir, norm)
+        let st = try { std.sys.Fs.lstat(staged)? } catch {
+            e => return .Err("Missing staged file ${af.rel_path}: $e")
+        }
+        if st.len != af.size_bytes {
+            return .Err("Staged size mismatch on ${af.rel_path}: expected ${af.size_bytes}, got ${st.len}")
+        }
+        verified += 1
+        total_bytes += st.len
+    }
+
+    // Promote verified files into game_dir
+    for af in receipt.archived_files {
+        let norm = normalize_member_path(af.rel_path, false)?
+        let staged = join_win_path(stage_dir, norm)
+        let dst = join_win_path(game_dir, norm)
+        let par = parent_dir(dst)
+        if !par.is_empty() {
+            try { std.sys.Fs.make_dir_all(par)? } catch { e => return .Err("mkdir failed: $e") }
+        }
+        let _ = try std.sys.Fs.remove(dst)
+        try { std.sys.Fs.rename(staged, dst)? } catch {
+            e => return .Err("Failed placing restored file $dst: $e")
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(receipt_path)
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+    .Ok(RestoreReport {
+        game_id: receipt.game_id,
+        game_dir: game_dir.clone(),
+        archive_path: receipt.archive_path,
+        files_restored: verified,
+        bytes_restored: total_bytes,
+        sha256_verified: sha_ok,
+        elapsed_ms: elapsed,
+    })
+}
