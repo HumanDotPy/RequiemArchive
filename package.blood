@@ -1,7 +1,7 @@
 Package {
     name: "requiem_archive"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Scheduler]
 }
