@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Blood 0.0.26 & LLVM 21.1.8
+      - name: Install pinned Blood 0.0.30 & LLVM 21.1.8
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -28,7 +28,7 @@ jobs:
             if ($LASTEXITCODE -or (Get-FileHash $File).Hash -ne $Digest) { throw "Invalid $File" }
           }
           $tools = $env:RUNNER_TEMP
-          Get-Tool 'https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip' "$tools\blood.zip" '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
+          Get-Tool 'https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip' "$tools\blood.zip" 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
           Expand-Archive "$tools\blood.zip" "$tools\blood"
           $bin = (Get-ChildItem "$tools\blood" -Recurse -Filter blood.exe -File | Select-Object -First 1).DirectoryName
           if (!$bin) { throw 'Missing Blood compiler' }

@@ -16,7 +16,7 @@
 
 ## Usage
 
-Pin `requiem_archive` in your `package.blood` (Blood `0.0.26`):
+Pin `requiem_archive` in your `package.blood` (Blood `0.0.30`):
 
 ```blood
 Dep {
